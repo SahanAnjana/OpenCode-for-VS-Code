@@ -1,8 +1,14 @@
 # OpenCode in VS Code
 
+[![Version](https://img.shields.io/visual-studio-marketplace/v/sahananjana.opencode-for-vs-code?label=Marketplace&color=blue)](https://marketplace.visualstudio.com/items?itemName=sahananjana.opencode-for-vs-code)
+[![Installs](https://img.shields.io/visual-studio-marketplace/i/sahananjana.opencode-for-vs-code)](https://marketplace.visualstudio.com/items?itemName=sahananjana.opencode-for-vs-code)
+[![Rating](https://img.shields.io/visual-studio-marketplace/stars/sahananjana.opencode-for-vs-code)](https://marketplace.visualstudio.com/items?itemName=sahananjana.opencode-for-vs-code)
+
 A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) agent directly into VS Code's right secondary sidebar — styled to match Claude Code, with automatic server start/repair and deep editor integrations.
 
 > **Unofficial project.** Not affiliated with or endorsed by the OpenCode or Anthropic teams. Based on the MIT-licensed [sst/opencode](https://github.com/sst/opencode) VS Code extension.
+
+![OpenCode in VS Code sidebar](images/screenshot.png)
 
 ## Features
 
