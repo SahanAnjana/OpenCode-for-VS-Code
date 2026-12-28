@@ -4,7 +4,8 @@ export function deactivate() {}
 import * as vscode from "vscode"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { readFile, readdir, stat } from "node:fs/promises"
+import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises"
+import { createWriteStream } from "node:fs"
 import * as http from "node:http"
 import { homedir } from "node:os"
 import path from "node:path"
@@ -234,6 +235,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const openInBrowserDisposable = vscode.commands.registerCommand("opencode-for-vs-code.openInBrowser", () => sidebar.openInBrowser())
 
+  const installCliDisposable = vscode.commands.registerCommand("opencode-for-vs-code.installCli", () => sidebar.installNow())
+
   const configDisposable = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration("opencode-for-vs-code.serverUrl")) void sidebar.refresh()
   })
@@ -271,6 +274,7 @@ export function activate(context: vscode.ExtensionContext) {
     newSessionDisposable,
     refreshSidebarDisposable,
     openInBrowserDisposable,
+    installCliDisposable,
     explainDisposable,
     unitTestDisposable,
     reviewDisposable,
@@ -567,6 +571,9 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private readonly bridgeWaiters = new Set<() => void>()
   private modelTimer: ReturnType<typeof setInterval> | undefined
   private modelLabel: string | undefined
+  private installTried = false
+  private installing: Promise<string | undefined> | undefined
+  private cliMissing = false
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
@@ -608,12 +615,13 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.retryDelay = 3000
     this.bridgeReady = false
     this.offline = false
+    this.cliMissing = false
     this.setStatus("connecting")
     let server = await discoverServer()
     if (generation !== this.generation) return
     if (server === undefined && configuredServerUrl() === undefined) {
       this.setStatus("starting")
-      this.starting ??= startAndDiscover().finally(() => {
+      this.starting ??= this.startAndDiscover().finally(() => {
         this.starting = undefined
       })
       server = await this.starting
@@ -623,7 +631,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       this.offline = true
       this.setStatus("offline")
       this.stopModelPolling()
-      view.webview.html = offlineHtml(randomNonce())
+      view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
       this.scheduleRetry(view)
       return
     }
@@ -634,6 +642,67 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     const url = await frameUrl(local, server)
     if (this.view !== view || generation !== this.generation) return
     view.webview.html = webviewHtml(url, local)
+  }
+
+  // First run on a machine with no OpenCode at all: resolve the CLI (PATH first, then the copy this
+  // extension manages), and when nothing exists, download the official standalone build once.
+  private async startAndDiscover(): Promise<Server | undefined> {
+    let cli = await resolveCli()
+    if (cli === undefined && !this.installTried) {
+      this.installTried = true
+      cli = await this.installWithProgress()
+    }
+    if (cli === undefined) {
+      this.cliMissing = true
+      return undefined
+    }
+    if (!(await launchService(cli))) return undefined
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      const server = await discoverServer()
+      if (server !== undefined) return server
+      await new Promise((resolve) => setTimeout(resolve, 400))
+    }
+    return undefined
+  }
+
+  private installWithProgress(): Promise<string | undefined> {
+    if (this.installing !== undefined) return this.installing
+    const task = (async () => {
+      try {
+        const installed = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: "Installing OpenCode CLI…", cancellable: false },
+          async (progress) => {
+            try {
+              const result = await installCli(this.context, (message) => progress.report({ message }))
+              if (result !== undefined) {
+                void vscode.window.showInformationMessage(
+                  "OpenCode CLI installed — connect a provider in the sidebar to finish setup.",
+                )
+              }
+              return result
+            } catch (error) {
+              void vscode.window.showErrorMessage(
+                `OpenCode CLI install failed: ${error instanceof Error ? error.message : String(error)}`,
+              )
+              return undefined
+            }
+          },
+        )
+        return installed
+      } finally {
+        this.installing = undefined
+      }
+    })()
+    this.installing = task
+    return task
+  }
+
+  // Manual trigger: the offline panel's Install button and the "Install OpenCode CLI" command.
+  async installNow() {
+    this.installTried = true
+    await this.installWithProgress()
+    await this.refresh()
   }
 
   async openInBrowser() {
@@ -730,6 +799,8 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     const type = (message as { type?: unknown }).type
     if (type === "bridge-ready") this.markBridgeReady()
     if (type === "retry") void this.refresh()
+    if (type === "install") void this.installNow()
+    if (type === "docs") void vscode.env.openExternal(vscode.Uri.parse("https://opencode.ai/docs"))
     if (type === "terminal") void vscode.commands.executeCommand("opencode-for-vs-code.openTerminal")
   }
 
@@ -860,9 +931,9 @@ function configuredServerUrl(): string | undefined {
 
 // Ask the OpenCode CLI to join or start the shared background service (`opencode serve --service`).
 // A contender that finds a healthy service exits right away; otherwise it registers `service.json`.
-function launchService(): Promise<boolean> {
+function launchService(cli: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn("opencode", ["serve", "--service"], {
+    const child = spawn(cli, ["serve", "--service"], {
       detached: true,
       windowsHide: true,
       stdio: "ignore",
@@ -877,15 +948,161 @@ function launchService(): Promise<boolean> {
   })
 }
 
-async function startAndDiscover(): Promise<Server | undefined> {
-  if (!(await launchService())) return undefined
-  const deadline = Date.now() + 20_000
-  while (Date.now() < deadline) {
-    const server = await discoverServer()
-    if (server !== undefined) return server
-    await new Promise((resolve) => setTimeout(resolve, 400))
+// ---- First-run CLI bootstrap -------------------------------------------------
+// A brand-new user has no `opencode` binary. Rather than dead-ending on the offline page, the
+// extension downloads the official standalone build into ~/.opencode/bin (the same location the
+// curl installer uses) and starts the server from there. An existing CLI on PATH always wins.
+
+const CLI_DIR = path.join(homedir(), ".opencode", "bin")
+
+function cliBinaryName() {
+  return process.platform === "win32" ? "opencode.exe" : "opencode"
+}
+
+function managedCliPath() {
+  return path.join(CLI_DIR, cliBinaryName())
+}
+
+async function resolveCli(): Promise<string | undefined> {
+  const fromPath = await findOnPath("opencode")
+  if (fromPath !== undefined) return fromPath
+  const managed = managedCliPath()
+  if ((await stat(managed).catch(() => undefined)) !== undefined) return managed
+  return undefined
+}
+
+function findOnPath(name: string): Promise<string | undefined> {
+  const tool = process.platform === "win32" ? "where.exe" : "which"
+  return new Promise((resolve) => {
+    const child = spawn(tool, [name], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })
+    let output = ""
+    child.stdout?.on("data", (chunk) => {
+      output += String(chunk)
+    })
+    child.once("error", () => resolve(undefined))
+    child.once("close", (code) => {
+      const first = output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line !== "")
+      resolve(code === 0 && first !== undefined ? first : undefined)
+    })
+  })
+}
+
+function cliDownloadUrl(): string | undefined {
+  const base = "https://opencode.ai/update/api/latest/cli/opencode/"
+  const arch = process.arch === "arm64" ? "arm64" : "x64"
+  if (process.platform === "darwin") return `${base}opencode-darwin-${arch}.zip`
+  if (process.platform === "win32") return `${base}opencode-windows-${arch}.zip`
+  if (process.platform === "linux") {
+    const report = process.report.getReport() as { header?: { glibcVersionRuntime?: string } }
+    const musl = report.header?.glibcVersionRuntime === undefined
+    return `${base}opencode-linux-${arch}${musl ? "-musl" : ""}.tar.gz`
   }
   return undefined
+}
+
+async function downloadCli(url: string, destination: string, report: (message: string) => void) {
+  const response = await fetch(url)
+  if (!response.ok || response.body === null) throw new Error(`download failed (HTTP ${response.status})`)
+  const total = Number(response.headers.get("content-length") ?? "0")
+  const file = createWriteStream(destination)
+  const reader = response.body.getReader()
+  let received = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    received += value.byteLength
+    const percent = total > 0 ? ` ${Math.round((received / total) * 100)}%` : ""
+    report(`Downloading${percent}`)
+    if (!file.write(Buffer.from(value))) await new Promise((resolve) => file.once("drain", () => resolve(undefined)))
+  }
+  await new Promise<void>((resolve, reject) => {
+    file.once("error", reject)
+    file.end(() => resolve())
+  })
+}
+
+async function extractCli(archive: string, destination: string) {
+  await mkdir(destination, { recursive: true })
+  // Windows and macOS ship bsdtar, which reads zip natively; Linux archives are tar.gz for GNU tar.
+  const args = archive.endsWith(".zip") ? ["-xf", archive, "-C", destination] : ["-xzf", archive, "-C", destination]
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("tar", args, { windowsHide: true, stdio: "ignore" })
+    child.once("error", reject)
+    child.once("close", (code) => (code === 0 ? resolve() : reject(new Error(`tar exited with code ${code}`))))
+  })
+}
+
+async function findBinary(root: string): Promise<string | undefined> {
+  const name = cliBinaryName()
+  const stack: Array<[string, number]> = [[root, 0]]
+  while (stack.length > 0) {
+    const [dir, depth] = stack.pop() as [string, number]
+    if (depth > 3) continue
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name === name) return path.join(dir, entry.name)
+      if (entry.isDirectory()) stack.push([path.join(dir, entry.name), depth + 1])
+    }
+  }
+  return undefined
+}
+
+async function installCli(context: vscode.ExtensionContext, report: (message: string) => void): Promise<string | undefined> {
+  const url = cliDownloadUrl()
+  if (url === undefined) return undefined
+  // globalStorageUri is not created until an extension writes through it; make sure it exists.
+  await mkdir(context.globalStorageUri.fsPath, { recursive: true })
+  const archive = path.join(context.globalStorageUri.fsPath, `opencode-cli-${Date.now()}${url.endsWith(".zip") ? ".zip" : ".tar.gz"}`)
+  const staging = `${archive}-staging`
+  try {
+    await downloadCli(url, archive, report)
+    report("Extracting…")
+    await extractCli(archive, staging)
+    const found = await findBinary(staging)
+    if (found === undefined) throw new Error("archive does not contain the opencode binary")
+    await mkdir(CLI_DIR, { recursive: true })
+    const target = managedCliPath()
+    try {
+      await rename(found, target)
+    } catch {
+      // Cross-device fallback (temp dir on a different volume than the home directory).
+      await copyFile(found, target)
+    }
+    if (process.platform !== "win32") await chmod(target, 0o755)
+    report("Verifying…")
+    const version = await runCapture(target, ["--version"])
+    if (version === undefined) throw new Error("installed binary failed to run --version")
+    return target
+  } finally {
+    await rm(archive, { force: true }).catch(() => undefined)
+    await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+function runCapture(file: string, args: string[]): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+      shell: process.platform === "win32",
+    })
+    let output = ""
+    child.stdout?.on("data", (chunk) => {
+      output += String(chunk)
+    })
+    child.once("error", () => resolve(undefined))
+    const timer = setTimeout(() => {
+      child.kill()
+      resolve(undefined)
+    }, 20_000)
+    child.once("close", (code) => {
+      clearTimeout(timer)
+      resolve(code === 0 ? output.trim() : undefined)
+    })
+  })
 }
 
 async function discoverServer(): Promise<Server | undefined> {
@@ -1006,7 +1223,19 @@ function webviewHtml(url: string, localOrigin: string) {
 </html>`
 }
 
-function offlineHtml(nonce: string) {
+function offlineHtml(nonce: string, cliMissing = false) {
+  const heading = cliMissing ? "OpenCode CLI not found" : "No running OpenCode server"
+  const body = cliMissing
+    ? `The <code>opencode</code> command line tool isn't installed yet. Installing it takes a moment — the sidebar connects automatically once it's ready.`
+    : `Could not find or start the server. Make sure the <code>opencode</code> CLI is on your PATH, or set <code>opencode-for-vs-code.serverUrl</code> in your settings. Retrying automatically…`
+  const actions = cliMissing
+    ? `<button class="primary" id="install">Install now</button>
+      <button class="secondary" id="terminal">Open Terminal</button>`
+    : `<button class="primary" id="retry">Retry</button>
+      <button class="secondary" id="terminal">Open Terminal</button>`
+  const listeners = cliMissing
+    ? `document.getElementById("install").addEventListener("click", () => vscode.postMessage({ type: "install" }))`
+    : `document.getElementById("retry").addEventListener("click", () => vscode.postMessage({ type: "retry" }))`
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1032,16 +1261,15 @@ function offlineHtml(nonce: string) {
 <body>
   <main>
     <div class="spark" aria-hidden="true">✦</div>
-    <h1>No running OpenCode server</h1>
-    <p>Could not find or start the server. Make sure the <code>opencode</code> CLI is on your PATH, or set <code>opencode-for-vs-code.serverUrl</code> in your settings. Retrying automatically…</p>
+    <h1>${heading}</h1>
+    <p>${body}</p>
     <div class="actions">
-      <button class="primary" id="retry">Retry</button>
-      <button class="secondary" id="terminal">Open Terminal</button>
+      ${actions}
     </div>
   </main>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi()
-    document.getElementById("retry").addEventListener("click", () => vscode.postMessage({ type: "retry" }))
+    ${listeners}
     document.getElementById("terminal").addEventListener("click", () => vscode.postMessage({ type: "terminal" }))
   </script>
 </body>

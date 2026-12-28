@@ -13,7 +13,7 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 ## Features
 
 - **Claude-themed sidebar** — the OpenCode web UI runs inside VS Code's secondary (right) sidebar with a custom `claude` palette, so it feels like a native companion panel.
-- **Zero-config connection** — auto-discovers a running OpenCode service, or starts one in the background (`opencode serve --service`) when none is registered. Graceful offline recovery with exponential-backoff retries.
+- **Zero-config connection** — auto-discovers a running OpenCode service, or starts one in the background (`opencode serve --service`) when none is registered. If the CLI itself is missing, it's downloaded and installed automatically on first run. Graceful offline recovery with exponential-backoff retries.
 - **Quick Launch** — `Ctrl+Esc` (`Cmd+Esc` on macOS) focuses the sidebar instantly.
 - **New Session** — `Ctrl+Shift+Esc` (`Cmd+Shift+Esc`) or the `+` title-bar button starts a fresh session.
 - **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
@@ -23,7 +23,8 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 
 ## Requirements
 
-- The [OpenCode CLI](https://opencode.ai) on your PATH (the extension starts it for you if it isn't running).
+- **Nothing to install up front.** If the [OpenCode CLI](https://opencode.ai) isn't already on your PATH, the extension downloads the official standalone build automatically on first use (into `~/.opencode/bin`) and starts the server for you.
+- You'll then connect a provider (API key or login) from the sidebar to start chatting.
 - VS Code 1.94 or newer.
 
 ## Keyboard shortcuts

@@ -2,7 +2,7 @@
   "name": "opencode-for-vs-code",
   "displayName": "OpenCode in VS Code",
   "description": "OpenCode sidebar for VS Code with a Claude Code-inspired look, auto-start, and editor integrations",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "publisher": "sahananjana",
   "repository": {
     "type": "git",
@@ -70,6 +70,11 @@
         "title": "Open in Browser",
         "category": "OpenCode",
         "icon": "$(link-external)"
+      },
+      {
+        "command": "opencode-for-vs-code.installCli",
+        "title": "Install OpenCode CLI",
+        "category": "OpenCode"
       },
       {
         "command": "opencode-for-vs-code.explain",
