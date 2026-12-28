@@ -292,16 +292,17 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
 
   function chip(server) {
     var connected = server.status === "connected";
+    var isBrowse = server.name === "browse";
     var el = document.createElement("span");
     el.className = "ocfc-chip";
     var dot = document.createElement("span");
     dot.className = "ocfc-dot" + (connected ? " on" : server.status === "pending" || server.status === "needs_auth" ? " warn" : "");
     var name = document.createElement("span");
     name.className = "ocfc-name";
-    name.textContent = server.name;
+    name.textContent = isBrowse ? "Edge Browser" : server.name;
     var button = document.createElement("button");
-    button.textContent = connected ? "Disconnect" : "Reconnect";
-    button.title = "MCP server · " + server.status;
+    button.textContent = connected ? "Disconnect" : "Connect";
+    button.title = (isBrowse ? "Edge Browser" : server.name) + " · " + server.status;
     button.addEventListener("click", function (event) {
       event.stopPropagation();
       event.preventDefault();
@@ -365,11 +366,22 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
     var composer = document.getElementById("composer");
     var bar = ensureBar();
     if (bar === undefined) return;
-    if (composer === null || sessionID === null || servers.length === 0) {
+    var rect = composer !== null ? composer.getBoundingClientRect() : null;
+    var textarea = composer ? composer.querySelector("textarea") : null;
+    var isSlashCommand = textarea && textarea.value && textarea.value.trimLeft().startsWith("/");
+    var overlap = false;
+    if (!isSlashCommand && rect) {
+      var stripTop = rect.top - 28;
+      var pops = document.querySelectorAll(".autocomplete, .suggestions, [role=listbox], .dropdown-menu");
+      for (var p = 0; p < pops.length; p++) {
+        var pr = pops[p].getBoundingClientRect();
+        if (pr.width > 0 && pr.height > 0 && pr.bottom > stripTop && pr.top < rect.bottom) { overlap = true; break; }
+      }
+    }
+    if (composer === null || rect === null || sessionID === null || servers.length === 0 || isSlashCommand || overlap) {
       if (bar.style.display !== "none") bar.style.display = "none";
       return;
     }
-    var rect = composer.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10 || rect.bottom < 0 || rect.top > window.innerHeight) {
       if (bar.style.display !== "none") bar.style.display = "none";
       return;

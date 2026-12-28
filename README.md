@@ -18,7 +18,7 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 - **New Session** — `Ctrl+Shift+Esc` (`Cmd+Shift+Esc`) or the `+` title-bar button starts a fresh session.
 - **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
 
-- **MCP status strip** — a bar right above the chat's text input shows the MCP servers of the session you're in (e.g. OpenCode Browse) with one-click **Disconnect** / **Reconnect**, Claude-Code style. It follows the active session and its project's resolved MCP config, and hides when the session has none.
+- **MCP status strip** — a bar right above the chat's text input shows the MCP servers of the session you're in (e.g. **Edge Browser** / Browse) with one-click **Disconnect** / **Connect**, Claude-Code style. It follows the active session and its project's resolved MCP config, hides when the session has none, and steps out of the way while the `/` command menu is open.
 - **File references** — `Ctrl+Alt+K` (`Cmd+Option+K`) inserts the active selection as an `@file#37-42` mention into the prompt.
 - **Fix with OpenCode** — a lightbulb quick fix on any error/warning diagnostic sends the message and surrounding code straight into the agent prompt.
 - **Selection commands** — right-click to *Explain*, *Generate Unit Tests*, or *Review Code* with OpenCode.

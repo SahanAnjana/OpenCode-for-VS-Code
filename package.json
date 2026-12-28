@@ -2,7 +2,7 @@
   "name": "opencode-for-vs-code",
   "displayName": "OpenCode in VS Code",
   "description": "OpenCode sidebar for VS Code with a Claude Code-inspired look, auto-start, and editor integrations",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "publisher": "sahananjana",
   "repository": {
     "type": "git",
