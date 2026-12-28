@@ -20,6 +20,13 @@ const ASSETS_PORT = 38917
 const REMOTE_ASSETS_PORT = 38927
 const ASSETS_PORT_ATTEMPTS = 10
 const PALETTE_ID = "claude"
+// The server is checked while VS Code is open. One slow answer does not mean it stopped, so it is only
+// relaunched after several failed checks, and launches that keep failing are spaced out.
+const WATCH_INTERVAL_MS = 10_000
+const WATCH_PROBE_TIMEOUT_MS = 5000
+const WATCH_FAILURES = 3
+const LAUNCH_RETRY_MIN_MS = 10_000
+const LAUNCH_RETRY_MAX_MS = 5 * 60_000
 
 const PALETTE_SEED_JS = `/* palette-seed.js — seeds the Rune settings theme from ?palette=<id> before the app boots.
  * Only fills the theme when the user has not already stored one, so manual theme picks persist. */
@@ -800,6 +807,8 @@ const ERROR_HINT_JS = `/* error-hint.js — suggests switching models when the o
 type Server = {
   url: string
   password?: string
+  // Identifies the server process, so a restart on the same address is noticed.
+  instance?: string
 }
 
 type BridgeRequest = { type: "opencode:new-session" } | { type: "opencode:insert-text"; text: string }
@@ -807,6 +816,7 @@ type BridgeRequest = { type: "opencode:new-session" } | { type: "opencode:insert
 type Registration = {
   url?: string
   password?: string
+  instance?: string
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -879,7 +889,7 @@ export function activate(context: vscode.ExtensionContext) {
   const installCliDisposable = vscode.commands.registerCommand("opencode-for-vs-code.installCli", () => sidebar.installNow())
 
   const configDisposable = vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration("opencode-for-vs-code.serverUrl")) void sidebar.refresh()
+    if (event.affectsConfiguration("opencode-for-vs-code.serverUrl")) void sidebar.reconnect()
   })
 
   // Lightbulb action: hand a diagnostic (plus surrounding code) to the sidebar prompt.
@@ -923,6 +933,8 @@ export function activate(context: vscode.ExtensionContext) {
     codeActionDisposable,
     configDisposable,
   )
+
+  sidebar.keepAlive()
 
   async function openTerminal() {
     // Create a new terminal in split screen
@@ -1222,8 +1234,13 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private starting: Promise<Server | undefined> | undefined
   private generation = 0
   private offline = false
-  private retryDelay = 3000
-  private retryTimer: ReturnType<typeof setTimeout> | undefined
+  private server: Server | undefined
+  private refreshing = 0
+  private disposed = false
+  private watchTimer: ReturnType<typeof setTimeout> | undefined
+  private failedChecks = 0
+  private launchDelay = LAUNCH_RETRY_MIN_MS
+  private nextLaunchAt = 0
   private bridgeReady = false
   private openedWorkspaceSession = false
   private readonly bridgeWaiters = new Set<() => void>()
@@ -1238,7 +1255,14 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.status.command = "opencode-for-vs-code.openSidebar"
     this.status.show()
     this.setStatus("connecting")
-    context.subscriptions.push(this.status, { dispose: () => this.assets.dispose() })
+    context.subscriptions.push(this.status, {
+      dispose: () => {
+        this.disposed = true
+        clearTimeout(this.watchTimer)
+        this.stopModelPolling()
+        this.assets.dispose()
+      },
+    })
   }
 
   get visible() {
@@ -1255,7 +1279,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     }
     view.onDidDispose(() => {
       if (this.view === view) this.view = undefined
-      this.clearRetry()
       this.stopModelPolling()
     })
     view.onDidChangeVisibility(() => {
@@ -1265,36 +1288,47 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     void this.refresh()
   }
 
+  // Keeps a server up for as long as this window is open, whether or not the sidebar is. The server is
+  // shared with terminals and other windows, so it is left running when the window closes.
+  keepAlive() {
+    this.scheduleWatch(0)
+  }
+
+  // Starts over with the current settings, e.g. after the server URL changed.
+  async reconnect() {
+    this.server = undefined
+    this.failedChecks = 0
+    this.nextLaunchAt = 0
+    if (this.view === undefined) this.scheduleWatch(0)
+    else await this.refresh()
+  }
+
   async refresh() {
+    this.refreshing++
+    try {
+      await this.load()
+    } finally {
+      this.refreshing--
+    }
+  }
+
+  private async load() {
     const view = this.view
     if (view === undefined) return
     const generation = ++this.generation
-    this.clearRetry()
-    this.retryDelay = 3000
     this.bridgeReady = false
     this.offline = false
     this.cliMissing = false
     this.setStatus("connecting")
-    let server = await discoverServer()
-    if (generation !== this.generation) return
-    if (server === undefined && configuredServerUrl() === undefined) {
-      this.setStatus("starting")
-      this.starting ??= this.startAndDiscover().finally(() => {
-        this.starting = undefined
-      })
-      server = await this.starting
-    }
+    let server = await this.connect(true)
+    // A start already under way for the background check does not install the CLI; do that now.
+    if (server === undefined && this.cliMissing && !this.installTried) server = await this.connect(true)
     if (this.view !== view || generation !== this.generation) return
     if (server === undefined) {
-      this.offline = true
-      this.setStatus("offline")
-      this.stopModelPolling()
-      view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
-      this.scheduleRetry(view)
+      this.showOffline()
       return
     }
-    this.setStatus("online", server.url)
-    this.startModelPolling(server)
+    this.markOnline(server)
     const local = await this.assets.attach(server.url)
     if (this.view !== view || generation !== this.generation) return
     // Only on the first load, so a later refresh does not switch away from the open session.
@@ -1305,11 +1339,85 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     view.webview.html = webviewHtml(url, local)
   }
 
+  // Finds the running server or starts one. A manually configured server is never started from here.
+  private async connect(allowInstall: boolean): Promise<Server | undefined> {
+    const server = await discoverServer()
+    if (server !== undefined || configuredServerUrl() !== undefined) return server
+    this.setStatus("starting")
+    this.starting ??= this.startAndDiscover(allowInstall).finally(() => {
+      this.starting = undefined
+    })
+    return this.starting
+  }
+
+  private markOnline(server: Server) {
+    this.server = server
+    this.offline = false
+    this.failedChecks = 0
+    this.launchDelay = LAUNCH_RETRY_MIN_MS
+    this.nextLaunchAt = 0
+    this.setStatus("online", server.url)
+    if (this.view !== undefined) this.startModelPolling(server)
+  }
+
+  private showOffline() {
+    const shown = this.offline
+    this.server = undefined
+    this.offline = true
+    this.stopModelPolling()
+    this.setStatus("offline")
+    if (this.view !== undefined && !shown) this.view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
+  }
+
+  private scheduleWatch(delay = WATCH_INTERVAL_MS) {
+    clearTimeout(this.watchTimer)
+    if (this.disposed) return
+    this.watchTimer = setTimeout(() => {
+      void this.watch()
+        .catch(() => undefined)
+        .finally(() => this.scheduleWatch())
+    }, delay)
+  }
+
+  private async watch() {
+    if (this.refreshing > 0) return
+    const known = this.server
+    const found = await discoverServer(WATCH_PROBE_TIMEOUT_MS)
+    if (this.disposed) return
+    if (found !== undefined) return this.adopt(found)
+    if (known !== undefined) {
+      const alive = configuredServerUrl() === undefined && (await probe(known.url, known.password, WATCH_PROBE_TIMEOUT_MS))
+      this.failedChecks = alive ? 0 : this.failedChecks + 1
+      if (this.failedChecks < WATCH_FAILURES) return
+    }
+    if (this.disposed || this.refreshing > 0) return
+    if (configuredServerUrl() !== undefined) {
+      this.showOffline()
+      return
+    }
+    if (Date.now() < this.nextLaunchAt) return
+    const started = await this.connect(false)
+    if (this.disposed) return
+    if (started !== undefined) return this.adopt(started)
+    this.nextLaunchAt = Date.now() + this.launchDelay
+    this.launchDelay = Math.min(this.launchDelay * 2, LAUNCH_RETRY_MAX_MS)
+    if (this.refreshing === 0) this.showOffline()
+  }
+
+  // The page is only reloaded for a different server process, so a brief hiccup never interrupts typing.
+  private async adopt(server: Server) {
+    this.failedChecks = 0
+    if (this.refreshing > 0) return
+    if (this.server !== undefined && sameServer(this.server, server)) return
+    if (this.view === undefined) this.markOnline(server)
+    else await this.refresh()
+  }
+
   // First run on a machine with no OpenCode at all: resolve the CLI (PATH first, then the copy this
   // extension manages), and when nothing exists, download the official standalone build once.
-  private async startAndDiscover(): Promise<Server | undefined> {
+  private async startAndDiscover(allowInstall: boolean): Promise<Server | undefined> {
     let cli = await resolveCli()
-    if (cli === undefined && !this.installTried) {
+    if (cli === undefined && allowInstall && !this.installTried) {
       this.installTried = true
       cli = await this.installWithProgress()
     }
@@ -1317,6 +1425,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       this.cliMissing = true
       return undefined
     }
+    this.cliMissing = false
     if (!(await launchService(cli))) return undefined
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline) {
@@ -1363,7 +1472,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   async installNow() {
     this.installTried = true
     await this.installWithProgress()
-    await this.refresh()
+    await this.reconnect()
   }
 
   async openInBrowser() {
@@ -1465,35 +1574,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     if (type === "terminal") void vscode.commands.executeCommand("opencode-for-vs-code.openTerminal")
   }
 
-  private clearRetry() {
-    if (this.retryTimer === undefined) return
-    clearTimeout(this.retryTimer)
-    this.retryTimer = undefined
-  }
-
-  // While offline the page quietly re-checks server registrations with backoff. Starting the CLI is
-  // left to the Retry button (or reopening the sidebar) so a missing binary is not spawned in a loop.
-  private scheduleRetry(view: vscode.WebviewView) {
-    this.clearRetry()
-    const delay = this.retryDelay
-    this.retryDelay = Math.min(this.retryDelay * 2, 15_000)
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = undefined
-      void this.retry(view)
-    }, delay)
-  }
-
-  private async retry(view: vscode.WebviewView) {
-    if (this.view !== view || !this.offline) return
-    const server = await discoverServer()
-    if (this.view !== view) return
-    if (server !== undefined) {
-      void this.refresh()
-      return
-    }
-    if (this.offline) this.scheduleRetry(view)
-  }
-
   private setStatus(state: "connecting" | "starting" | "online" | "offline", url?: string) {
     if (state === "connecting") {
       this.status.text = "$(loading~spin) OpenCode"
@@ -1555,9 +1635,9 @@ async function readRegistration(file: string): Promise<Registration | undefined>
   try {
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed !== "object" || parsed === null) return undefined
-    const { url, password } = parsed as { url?: unknown; password?: unknown }
+    const { url, password, id, pid } = parsed as { url?: unknown; password?: unknown; id?: unknown; pid?: unknown }
     if (typeof url !== "string") return undefined
-    return { url, ...(typeof password === "string" ? { password } : {}) }
+    return { url, instance: `${id}:${pid}`, ...(typeof password === "string" ? { password } : {}) }
   } catch {
     return undefined
   }
@@ -1574,11 +1654,11 @@ function validServerUrl(input: string | undefined): string | undefined {
   }
 }
 
-async function probe(url: string, password?: string): Promise<boolean> {
+async function probe(url: string, password?: string, timeoutMs = 1500): Promise<boolean> {
   const headers = password === undefined ? undefined : { authorization: authorization(password) }
   const response = await fetch(new URL("/api/info", url), {
     headers,
-    signal: AbortSignal.timeout(1500),
+    signal: AbortSignal.timeout(timeoutMs),
   }).catch(() => undefined)
   if (response === undefined) return false
   if (response.ok) return true
@@ -1594,7 +1674,9 @@ function configuredServerUrl(): string | undefined {
 // A contender that finds a healthy service exits right away; otherwise it registers `service.json`.
 function launchService(cli: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(cli, ["serve", "--service"], {
+    // On Windows this runs through a shell, which would split an unquoted path at its spaces.
+    const command = process.platform === "win32" ? `"${cli}"` : cli
+    const child = spawn(command, ["serve", "--service"], {
       detached: true,
       windowsHide: true,
       stdio: "ignore",
@@ -1766,21 +1848,25 @@ function runCapture(file: string, args: string[]): Promise<string | undefined> {
   })
 }
 
-async function discoverServer(): Promise<Server | undefined> {
+async function discoverServer(timeoutMs?: number): Promise<Server | undefined> {
   const configured = configuredServerUrl()
   if (configured !== undefined) {
     // A manually configured URL may still match a registered service, whose password we can reuse.
     const registered = (await registrations()).find((entry) => validServerUrl(entry.url) === configured)
     const password = registered?.password
-    if (await probe(configured, password)) return { url: configured, password }
+    if (await probe(configured, password, timeoutMs)) return { url: configured, password, instance: registered?.instance }
     return undefined
   }
   for (const registration of await registrations()) {
     const url = validServerUrl(registration.url)
     if (url === undefined) continue
-    if (await probe(url, registration.password)) return { url, password: registration.password }
+    if (await probe(url, registration.password, timeoutMs)) return { ...registration, url }
   }
   return undefined
+}
+
+function sameServer(a: Server, b: Server) {
+  return a.url === b.url && a.password === b.password && a.instance === b.instance
 }
 
 // Browsers authenticate to the web app with a pairing code in the URL fragment, which the app redeems for a

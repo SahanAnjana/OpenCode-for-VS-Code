@@ -13,7 +13,8 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 ## Features
 
 - **Claude-themed sidebar** — the OpenCode web UI runs inside VS Code's secondary (right) sidebar with a custom `claude` palette, so it feels like a native companion panel.
-- **Zero-config connection** — auto-discovers a running OpenCode service, or starts one in the background (`opencode serve --service`) when none is registered. If the CLI itself is missing, it's downloaded and installed automatically on first run. Graceful offline recovery with exponential-backoff retries.
+- **Zero-config connection** — auto-discovers a running OpenCode service, or starts one in the background (`opencode serve --service`) when none is registered. If the CLI itself is missing, it's downloaded and installed automatically the first time you open the sidebar.
+- **Always-on server** — while VS Code is open, the extension starts the OpenCode server and checks it every 10 seconds, even with the sidebar closed. If the server stops, it is restarted and the sidebar reconnects. The server is shared with your terminals and other windows, so it keeps running after VS Code closes; `opencode service stop` stops it. If you set `serverUrl`, that server is only watched, never started.
 - **Quick Launch** — `Ctrl+Esc` (`Cmd+Esc` on macOS) focuses the sidebar instantly.
 - **New Session** — `Ctrl+Shift+Esc` (`Cmd+Shift+Esc`) or the `+` title-bar button starts a fresh session.
 - **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
@@ -42,7 +43,7 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `opencode-for-vs-code.serverUrl` | `""` | URL of an OpenCode server to use. Leave empty to auto-discover or auto-start the local service. |
+| `opencode-for-vs-code.serverUrl` | `""` | URL of an OpenCode server to use. Leave empty to auto-discover, auto-start and keep the local service running. |
 
 ## Development
 
