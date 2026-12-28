@@ -156,13 +156,253 @@ const BRIDGE_JS = `/* sidebar-bridge.js — lets the VS Code webview drive the w
 })();
 `
 
+// The in-page companion to the sidebar: draws the MCP status strip directly above the chat's prompt,
+// scoped to the session currently open in the sidebar. The server's active session resolves to a
+// project directory, and `GET /api/mcp?location[directory]=...` returns that project's resolved MCP
+// set (global and project config merged), so each session shows its own servers. Calls reuse the
+// app's own pairing session token and go through this extension's asset proxy (same origin), so no
+// credentials travel through the webview wrapper.
+const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the composer. */
+(function () {
+  "use strict";
+  var BAR_ID = "ocfc-mcp-strip";
+  var POLL_MS = 4000;
+  var strip = undefined;
+  var servers = [];
+  var sessionID = null;
+  var directory = null;
+  var busy = false;
+  var lastJson = "";
+  var lastPos = "";
+
+  function cssText() {
+    return (
+      "#" + BAR_ID + "{position:fixed;z-index:2147483000;display:none;align-items:center;gap:4px;box-sizing:border-box;padding:2px 6px;border-radius:8px;font:11px/16px -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;white-space:nowrap;overflow-x:auto;scrollbar-width:none;}" +
+      "#" + BAR_ID + "::-webkit-scrollbar{display:none}" +
+      "#" + BAR_ID + ".dark{background:rgba(24,24,24,0.82);border:1px solid rgba(255,255,255,0.10);color:#ececea;backdrop-filter:blur(8px);}" +
+      "#" + BAR_ID + ".light{background:rgba(255,255,255,0.90);border:1px solid rgba(0,0,0,0.12);color:#1f1f1f;backdrop-filter:blur(8px);}" +
+      "#" + BAR_ID + " .ocfc-chip{display:inline-flex;align-items:center;gap:5px;padding:1px 3px 1px 7px;border-radius:999px;flex:0 0 auto;border:1px solid rgba(127,127,127,0.28);}" +
+      "#" + BAR_ID + " .ocfc-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:#8a8a8a;}" +
+      "#" + BAR_ID + " .ocfc-dot.on{background:#3fa66a;}" +
+      "#" + BAR_ID + " .ocfc-dot.warn{background:#d9a13f;}" +
+      "#" + BAR_ID + " .ocfc-name{font-weight:600;}" +
+      "#" + BAR_ID + " button{border:0;background:none;padding:0 4px;border-radius:6px;font:inherit;color:#d97757;cursor:pointer;}" +
+      "#" + BAR_ID + " button:hover{background:rgba(217,119,87,0.16);}" +
+      "#" + BAR_ID + " button:disabled{opacity:0.5;cursor:default;}"
+    );
+  }
+
+  function injectStyle() {
+    var head = document.head || document.documentElement;
+    if (!head) return false;
+    var el = document.createElement("style");
+    el.textContent = cssText();
+    head.appendChild(el);
+    return true;
+  }
+
+  // The app stores the pairing session token per server URL; present it as Basic opencode:<token>,
+  // which the server accepts everywhere the password works (ServerAuth.authorized falls back to
+  // verifySession). Without a token the server is open and no header is needed.
+  function sessionToken() {
+    try {
+      var map = JSON.parse(localStorage.getItem("opencode-rune.signin") || "{}");
+      var url = "";
+      try {
+        url = new URLSearchParams(location.search).get("server") || "";
+      } catch (e) {}
+      if (url && typeof map[url] === "string") return map[url];
+      var keys = Object.keys(map);
+      return keys.length === 1 && typeof map[keys[0]] === "string" ? map[keys[0]] : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function authHeaders() {
+    var token = sessionToken();
+    if (token === undefined) return undefined;
+    var value;
+    try {
+      value = "Basic " + btoa("opencode:" + token);
+    } catch (e) {
+      return undefined;
+    }
+    return { authorization: value };
+  }
+
+  function api(path, init) {
+    var options = init || {};
+    var headers = authHeaders();
+    if (headers !== undefined) options.headers = headers;
+    return fetch(path, options).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.status === 204 ? null : response.json();
+    });
+  }
+
+  function locationQuery() {
+    return directory ? "?location%5Bdirectory%5D=" + encodeURIComponent(directory) : "";
+  }
+
+  function refreshSession() {
+    return api("/api/session/active").then(function (parsed) {
+      var data = parsed && parsed.data;
+      var sid = data && typeof data === "object" ? Object.keys(data)[0] : undefined;
+      if (typeof sid !== "string" || sid === "") {
+        sessionID = null;
+        directory = null;
+        return null;
+      }
+      if (sid === sessionID && directory !== null) return directory;
+      sessionID = sid;
+      return api("/api/session/" + encodeURIComponent(sid)).then(function (detail) {
+        var loc = detail && detail.data && detail.data.location;
+        directory = loc && typeof loc.directory === "string" ? loc.directory : null;
+        return directory;
+      });
+    });
+  }
+
+  function refreshMcp() {
+    return api("/api/mcp" + locationQuery()).then(function (parsed) {
+      var list = parsed && Array.isArray(parsed.data) ? parsed.data : [];
+      servers = list
+        .filter(function (entry) {
+          return entry && typeof entry.name === "string" && entry.name !== "";
+        })
+        .map(function (entry) {
+          var status = entry.status && typeof entry.status.status === "string" ? entry.status.status : "unknown";
+          return { name: entry.name, status: status };
+        });
+      lastJson = "";
+    });
+  }
+
+  function poll() {
+    refreshSession()
+      .then(function () {
+        return refreshMcp();
+      })
+      .catch(function () {
+        // Transient failures (pairing still in flight, server restarting) keep the last state;
+        // the next tick retries.
+      });
+  }
+
+  function chip(server) {
+    var connected = server.status === "connected";
+    var el = document.createElement("span");
+    el.className = "ocfc-chip";
+    var dot = document.createElement("span");
+    dot.className = "ocfc-dot" + (connected ? " on" : server.status === "pending" || server.status === "needs_auth" ? " warn" : "");
+    var name = document.createElement("span");
+    name.className = "ocfc-name";
+    name.textContent = server.name;
+    var button = document.createElement("button");
+    button.textContent = connected ? "Disconnect" : "Reconnect";
+    button.title = "MCP server · " + server.status;
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      event.preventDefault();
+      act(server, connected ? "disconnect" : "connect", button);
+    });
+    el.appendChild(dot);
+    el.appendChild(name);
+    el.appendChild(button);
+    return el;
+  }
+
+  function act(server, action, button) {
+    if (busy) return;
+    busy = true;
+    button.disabled = true;
+    var label = button.textContent;
+    api("/api/experimental/mcp/" + encodeURIComponent(server.name) + "/" + action + locationQuery(), {
+      method: "POST",
+    })
+      .then(function () {
+        return refreshMcp();
+      })
+      .catch(function () {
+        button.textContent = "failed";
+        setTimeout(function () {
+          button.textContent = label;
+        }, 2000);
+      })
+      .then(function () {
+        busy = false;
+        button.disabled = false;
+      });
+  }
+
+  function ensureBar() {
+    if (strip !== undefined && strip.isConnected) return strip;
+    if (strip === undefined && !injectStyle()) return undefined;
+    if (strip === undefined) {
+      strip = document.createElement("div");
+      strip.id = BAR_ID;
+    }
+    document.body.appendChild(strip);
+    return strip;
+  }
+
+  function schemeClass() {
+    var scheme = document.documentElement ? document.documentElement.getAttribute("data-scheme") : null;
+    return scheme === "light" ? "light" : "dark";
+  }
+
+  // The composer is absolutely positioned by the app and grows while typing, so the bar follows it
+  // every frame, writing styles only when something actually moved.
+  function frame() {
+    try {
+      tick();
+    } catch (e) {}
+    requestAnimationFrame(frame);
+  }
+
+  function tick() {
+    var composer = document.getElementById("composer");
+    var bar = ensureBar();
+    if (bar === undefined) return;
+    if (composer === null || sessionID === null || servers.length === 0) {
+      if (bar.style.display !== "none") bar.style.display = "none";
+      return;
+    }
+    var rect = composer.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10 || rect.bottom < 0 || rect.top > window.innerHeight) {
+      if (bar.style.display !== "none") bar.style.display = "none";
+      return;
+    }
+    var height = 24;
+    var top = Math.max(rect.top - height - 4, 2);
+    var key = Math.round(rect.left) + ":" + Math.round(top) + ":" + Math.round(rect.width) + ":" + schemeClass();
+    if (key !== lastPos) {
+      lastPos = key;
+      bar.className = schemeClass();
+      bar.style.left = Math.round(rect.left) + "px";
+      bar.style.top = Math.round(top) + "px";
+      bar.style.width = Math.round(rect.width) + "px";
+    }
+    var json = JSON.stringify(servers);
+    if (json !== lastJson) {
+      lastJson = json;
+      bar.replaceChildren();
+      for (var i = 0; i < servers.length; i++) bar.appendChild(chip(servers[i]));
+    }
+    if (bar.style.display !== "flex") bar.style.display = "flex";
+  }
+
+  requestAnimationFrame(frame);
+  poll();
+  setInterval(poll, POLL_MS);
+})();
+`
+
 type Server = {
   url: string
   password?: string
 }
-
-// One row of the MCP status strip: a server name and its connection status from `GET /api/mcp`.
-type McpChip = { name: string; status: string }
 
 type BridgeRequest = { type: "opencode:new-session" } | { type: "opencode:insert-text"; text: string }
 
@@ -386,8 +626,12 @@ class FixWithOpenCodeProvider implements vscode.CodeActionProvider {
 }
 
 // Serves the running server's web UI from a loopback origin we control, patching only:
-//   - `/`            → injects palette-seed.js so new sessions default to the Claude palette
+//   - `/`            → injects palette-seed.js, sidebar-bridge.js and mcp-strip.js so new sessions
+//                       default to the Claude palette and the session-scoped MCP strip rides above
+//                       the composer
 //   - `/themes.json` → adds the "claude" theme (unshipped in the installed CLI's catalog)
+//   - `/api/*`       → proxied with all methods and headers, so the in-page strip can read MCP
+//                       status and toggle connections with the app's own session token
 // Everything else is streamed from the upstream server, so the sidebar always matches its version.
 export class LocalAssetsServer {
   private server: http.Server | undefined
@@ -455,17 +699,23 @@ export class LocalAssetsServer {
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const method = req.method ?? "GET"
-    if (method !== "GET" && method !== "HEAD") {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname
+    // Static routes are read-only; API routes pass through with any method so the in-page strip can
+    // POST connect/disconnect calls.
+    const isApi = pathname === "/api" || pathname.startsWith("/api/")
+    if (method !== "GET" && method !== "HEAD" && !isApi) {
       res.writeHead(405, { allow: "GET, HEAD" }).end()
       return
     }
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname
     try {
       if (pathname === "/palette-seed.js") {
         return send(res, method, 200, "text/javascript; charset=utf-8", PALETTE_SEED_JS, { "cache-control": "no-store" })
       }
       if (pathname === "/sidebar-bridge.js") {
         return send(res, method, 200, "text/javascript; charset=utf-8", BRIDGE_JS, { "cache-control": "no-store" })
+      }
+      if (pathname === "/mcp-strip.js") {
+        return send(res, method, 200, "text/javascript; charset=utf-8", MCP_STRIP_JS, { "cache-control": "no-store" })
       }
       if (pathname === "/themes.json") {
         return send(res, method, 200, "application/json; charset=utf-8", await this.catalog(), {
@@ -491,7 +741,8 @@ export class LocalAssetsServer {
     const response = await fetch(new URL("/", this.upstreamUrl()), { signal: AbortSignal.timeout(5000) })
     if (!response.ok) throw new Error(`web UI responded ${response.status}`)
     const html = await response.text()
-    const tag = '<script src="palette-seed.js"></script><script src="sidebar-bridge.js"></script>'
+    const tag =
+      '<script src="palette-seed.js"></script><script src="sidebar-bridge.js"></script><script src="mcp-strip.js"></script>'
     const boot = /<script\b[^>]*\bsrc="boot\.js[^"]*"[^>]*>/
     const body = boot.test(html) ? html.replace(boot, (match) => `${tag}${match}`) : html.replace(/<\/head>/i, `${tag}</head>`)
     const csp = response.headers.get("content-security-policy") ?? undefined
@@ -540,7 +791,8 @@ export class LocalAssetsServer {
       if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain; charset=utf-8" })
       res.end(`OpenCode server unavailable: ${error.message}`)
     })
-    request.end()
+    if (method === "GET" || method === "HEAD") request.end()
+    else req.pipe(request)
   }
 }
 
@@ -574,10 +826,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private readonly bridgeWaiters = new Set<() => void>()
   private modelTimer: ReturnType<typeof setInterval> | undefined
   private modelLabel: string | undefined
-  private mcpServer: Server | undefined
-  private mcpTimer: ReturnType<typeof setInterval> | undefined
-  private mcpJson: string | undefined
-  private mcpServers: McpChip[] | undefined
   private installTried = false
   private installing: Promise<string | undefined> | undefined
   private cliMissing = false
@@ -606,7 +854,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       if (this.view === view) this.view = undefined
       this.clearRetry()
       this.stopModelPolling()
-      this.stopMcpPolling()
     })
     view.onDidChangeVisibility(() => {
       if (view.visible && this.offline) void this.refresh()
@@ -639,20 +886,17 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       this.offline = true
       this.setStatus("offline")
       this.stopModelPolling()
-      this.stopMcpPolling()
       view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
       this.scheduleRetry(view)
       return
     }
     this.setStatus("online", server.url)
     this.startModelPolling(server)
-    this.startMcpPolling(server)
     const local = await this.assets.attach(server.url)
     if (this.view !== view || generation !== this.generation) return
     const url = await frameUrl(local, server)
     if (this.view !== view || generation !== this.generation) return
     view.webview.html = webviewHtml(url, local)
-    this.postMcpStrip(view)
   }
 
   // First run on a machine with no OpenCode at all: resolve the CLI (PATH first, then the copy this
@@ -805,65 +1049,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.modelLabel = undefined
   }
 
-  // The strip lists the server's MCP servers (OpenCode Browse and friends) so a connected browser
-  // tool is visible from the chat and can be disconnected without leaving the sidebar.
-  private startMcpPolling(server: Server) {
-    this.stopMcpPolling()
-    this.mcpServer = server
-    void this.pollMcp()
-    this.mcpTimer = setInterval(() => void this.pollMcp(), 10_000)
-  }
-
-  private stopMcpPolling() {
-    if (this.mcpTimer === undefined) return
-    clearInterval(this.mcpTimer)
-    this.mcpTimer = undefined
-    this.mcpServer = undefined
-  }
-
-  private async pollMcp() {
-    const server = this.mcpServer
-    if (server === undefined) return
-    const servers = await listMcpServers(server)
-    // Transient failures keep the previous strip; the next tick retries.
-    if (servers === undefined) return
-    const json = JSON.stringify(servers)
-    if (json === this.mcpJson) return
-    this.mcpJson = json
-    this.mcpServers = servers
-    const view = this.view
-    if (view !== undefined) void view.webview.postMessage({ source: "opencode-strip", type: "mcp", servers })
-  }
-
-  // The webview replaces its html on every refresh, so the cached strip is re-sent once the new
-  // document is in place.
-  private postMcpStrip(view: vscode.WebviewView) {
-    if (this.mcpServers !== undefined) {
-      void view.webview.postMessage({ source: "opencode-strip", type: "mcp", servers: this.mcpServers })
-    }
-  }
-
-  // Disconnect/Reconnect from the strip. These runtime endpoints override the config until restart;
-  // the poll that follows repaints the strip with the new status.
-  private async mcpAction(name: string, action: "connect" | "disconnect") {
-    const server = this.mcpServer ?? (await discoverServer())
-    if (server === undefined) return
-    const url = new URL(`/api/experimental/mcp/${encodeURIComponent(name)}/${action}`, server.url)
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: server.password === undefined ? undefined : { authorization: authorization(server.password) },
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    } catch (error) {
-      void vscode.window.showErrorMessage(
-        `OpenCode: could not ${action} the "${name}" MCP server: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-    await this.pollMcp()
-  }
-
   private onMessage(message: unknown) {
     if (typeof message !== "object" || message === null) return
     const type = (message as { type?: unknown }).type
@@ -872,12 +1057,6 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     if (type === "install") void this.installNow()
     if (type === "docs") void vscode.env.openExternal(vscode.Uri.parse("https://opencode.ai/docs"))
     if (type === "terminal") void vscode.commands.executeCommand("opencode-for-vs-code.openTerminal")
-    if (type === "mcp-action") {
-      const { server, action } = message as { server?: unknown; action?: unknown }
-      if (typeof server === "string" && (action === "disconnect" || action === "connect")) {
-        void this.mcpAction(server, action)
-      }
-    }
   }
 
   private clearRetry() {
@@ -1234,27 +1413,6 @@ function escapeHtml(input: string) {
   return input.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
-// `GET /api/mcp` without a location query: the server's default location is where the globally
-// configured MCP servers live; a foreign location[directory] resolves an empty per-project set.
-async function listMcpServers(server: Server): Promise<McpChip[] | undefined> {
-  try {
-    const response = await fetch(new URL("/api/mcp", server.url), {
-      headers: server.password === undefined ? undefined : { authorization: authorization(server.password) },
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!response.ok) return undefined
-    const parsed = (await response.json()) as { data?: { name?: unknown; status?: { status?: unknown } }[] }
-    if (!Array.isArray(parsed.data)) return undefined
-    return parsed.data.flatMap((entry) =>
-      typeof entry.name === "string" && entry.name !== ""
-        ? [{ name: entry.name, status: typeof entry.status?.status === "string" ? entry.status.status : "unknown" }]
-        : [],
-    )
-  } catch {
-    return undefined
-  }
-}
-
 function webviewHtml(url: string, localOrigin: string) {
   const nonce = randomNonce()
   const origin = new URL(localOrigin).origin
@@ -1267,16 +1425,6 @@ function webviewHtml(url: string, localOrigin: string) {
 <style nonce="${nonce}">
   html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: var(--vscode-sideBar-background); }
   body { display: flex; flex-direction: column; }
-  #strip { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 4px 8px; box-sizing: border-box; background: var(--vscode-sideBarSectionHeader-background, rgba(128,128,128,0.08)); border-bottom: 1px solid rgba(128,128,128,0.15); font: 11px/16px var(--vscode-font-family); overflow-x: auto; scrollbar-width: none; }
-  #strip[hidden] { display: none; }
-  #strip::-webkit-scrollbar { display: none; }
-  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 3px 1px 7px; border: 1px solid rgba(128,128,128,0.3); border-radius: 999px; white-space: nowrap; }
-  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: #8a8a8a; flex: 0 0 auto; }
-  .chip .dot.on { background: #3fa66a; }
-  .chip .dot.warn { background: #d9a13f; }
-  .chip .name { color: var(--vscode-foreground); }
-  .chip button { border: 0; background: none; padding: 0 4px; border-radius: 6px; font: inherit; color: #d97757; cursor: pointer; }
-  .chip button:hover { background: rgba(217,119,87,0.14); }
   #frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; opacity: 0; transition: opacity 120ms ease-out; }
   #frame.ready { opacity: 1; }
   #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--vscode-descriptionForeground); font: 12px/18px var(--vscode-font-family); }
@@ -1287,7 +1435,6 @@ function webviewHtml(url: string, localOrigin: string) {
 </head>
 <body>
   <div id="loading" role="status"><span class="spark" aria-hidden="true">✦</span><span>Connecting to OpenCode…</span></div>
-  <div id="strip" hidden></div>
   <iframe id="frame" src="${escapeHtml(url)}" allow="clipboard-read; clipboard-write; fullscreen; autoplay" referrerpolicy="no-referrer"></iframe>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi()
@@ -1324,47 +1471,10 @@ function webviewHtml(url: string, localOrigin: string) {
         return
       }
       if (!data || typeof data !== "object") return
-      if (data.source === "opencode-strip" && data.type === "mcp") {
-        renderStrip(data.servers)
-        return
-      }
       if (data.source !== "opencode-host") return
       queue.push(data)
       flush()
     })
-
-    // MCP status strip: one chip per server (OpenCode Browse and friends) with a one-click
-    // Disconnect/Reconnect. Hidden entirely while the server reports no MCP servers.
-    function renderStrip(servers) {
-      const strip = document.getElementById("strip")
-      const list = Array.isArray(servers)
-        ? servers.filter((s) => s && typeof s.name === "string")
-        : []
-      strip.replaceChildren()
-      if (list.length === 0) {
-        strip.hidden = true
-        return
-      }
-      strip.hidden = false
-      for (const s of list) {
-        const connected = s.status === "connected"
-        const chip = document.createElement("span")
-        chip.className = "chip"
-        const dot = document.createElement("span")
-        dot.className = "dot" + (connected ? " on" : s.status === "pending" || s.status === "needs_auth" ? " warn" : "")
-        const name = document.createElement("span")
-        name.className = "name"
-        name.textContent = s.name
-        const button = document.createElement("button")
-        button.textContent = connected ? "Disconnect" : "Reconnect"
-        button.title = \`MCP server · \${s.status}\`
-        button.addEventListener("click", () =>
-          vscode.postMessage({ type: "mcp-action", server: s.name, action: connected ? "disconnect" : "connect" }),
-        )
-        chip.append(dot, name, button)
-        strip.append(chip)
-      }
-    }
   </script>
 </body>
 </html>`
