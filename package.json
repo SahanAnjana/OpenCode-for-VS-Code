@@ -1,0 +1,208 @@
+{
+  "name": "opencode-for-vs-code",
+  "displayName": "OpenCode for VS Code",
+  "description": "OpenCode sidebar for VS Code with a Claude Code-inspired look, auto-start, and editor integrations",
+  "version": "1.0.0",
+  "publisher": "sahananjana",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SahanAnjana/OpenCode-for-VS-Code"
+  },
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#000000",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "categories": [
+    "Other",
+    "AI"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "opencode-for-vs-code.openTerminal",
+        "title": "Open Terminal",
+        "category": "OpenCode",
+        "icon": {
+          "light": "images/button-dark.svg",
+          "dark": "images/button-light.svg"
+        }
+      },
+      {
+        "command": "opencode-for-vs-code.openNewTerminal",
+        "title": "New OpenCode Terminal",
+        "category": "OpenCode",
+        "icon": {
+          "light": "images/button-dark.svg",
+          "dark": "images/button-light.svg"
+        }
+      },
+      {
+        "command": "opencode-for-vs-code.addFilepathToTerminal",
+        "title": "Add Filepath to Sidebar",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-for-vs-code.openSidebar",
+        "title": "Open Sidebar",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-for-vs-code.newSession",
+        "title": "New Session",
+        "category": "OpenCode",
+        "icon": "$(add)"
+      },
+      {
+        "command": "opencode-for-vs-code.refreshSidebar",
+        "title": "Refresh Sidebar",
+        "category": "OpenCode",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "opencode-for-vs-code.openInBrowser",
+        "title": "Open in Browser",
+        "category": "OpenCode",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "opencode-for-vs-code.explain",
+        "title": "Explain with OpenCode",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-for-vs-code.unitTest",
+        "title": "Generate Unit Tests with OpenCode",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-for-vs-code.review",
+        "title": "Review Code with OpenCode",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-for-vs-code.fixError",
+        "title": "Fix with OpenCode",
+        "category": "OpenCode"
+      }
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "opencode-for-vs-code-sidebar",
+          "title": "OpenCode",
+          "icon": "images/sidebar-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "opencode-for-vs-code-sidebar": [
+        {
+          "type": "webview",
+          "id": "opencode-for-vs-code.sidebar",
+          "name": "OpenCode",
+          "icon": "images/sidebar-icon.svg"
+        }
+      ]
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "opencode-for-vs-code.openNewTerminal",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "opencode-for-vs-code.explain",
+          "group": "opencode@1"
+        },
+        {
+          "command": "opencode-for-vs-code.unitTest",
+          "group": "opencode@2"
+        },
+        {
+          "command": "opencode-for-vs-code.review",
+          "group": "opencode@3"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "opencode-for-vs-code.newSession",
+          "when": "view == opencode-for-vs-code.sidebar",
+          "group": "navigation@0"
+        },
+        {
+          "command": "opencode-for-vs-code.refreshSidebar",
+          "when": "view == opencode-for-vs-code.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "opencode-for-vs-code.openInBrowser",
+          "when": "view == opencode-for-vs-code.sidebar",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "OpenCode for VS Code",
+      "properties": {
+        "opencode-for-vs-code.serverUrl": {
+          "type": "string",
+          "default": "",
+          "description": "URL of the OpenCode server shown in the sidebar. Leave empty to auto-discover the running OpenCode service."
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "opencode-for-vs-code.openSidebar",
+        "title": "Focus OpenCode sidebar",
+        "key": "cmd+escape",
+        "mac": "cmd+escape",
+        "win": "ctrl+escape",
+        "linux": "ctrl+escape"
+      },
+      {
+        "command": "opencode-for-vs-code.openNewTerminal",
+        "title": "Run opencode",
+        "key": "cmd+shift+escape",
+        "mac": "cmd+shift+escape",
+        "win": "ctrl+shift+escape",
+        "linux": "ctrl+shift+escape"
+      },
+      {
+        "command": "opencode-for-vs-code.addFilepathToTerminal",
+        "title": "OpenCode: Insert At-Mentioned",
+        "key": "cmd+alt+k",
+        "mac": "cmd+alt+k",
+        "win": "ctrl+alt+K",
+        "linux": "ctrl+alt+K"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && npm run lint && node esbuild.js",
+    "watch:esbuild": "node esbuild.js --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "npm run check-types && npm run lint && node esbuild.js --production",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.94.0",
+    "@types/node": "20.x",
+    "@typescript-eslint/eslint-plugin": "^8.31.1",
+    "@typescript-eslint/parser": "^8.31.1",
+    "eslint": "^9.25.1",
+    "esbuild": "^0.25.3",
+    "typescript": "^5.8.3"
+  }
+}

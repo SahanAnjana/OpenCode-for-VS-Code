@@ -1,0 +1,27 @@
+name: Publish VS Code Extension
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Fetch by ref instead of raw commit SHA: this repo uses the
+          # SHA-256 object format, and GitHub does not support fetching
+          # arbitrary SHA-256 commits ("couldn't find remote ref").
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npx @vscode/vsce@latest publish --oidc

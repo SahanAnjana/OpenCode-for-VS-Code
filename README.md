@@ -1,0 +1,47 @@
+# OpenCode for VS Code
+
+A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) agent directly into VS Code's right secondary sidebar — styled to match Claude Code, with automatic server start/repair and deep editor integrations.
+
+> **Unofficial project.** Not affiliated with or endorsed by the OpenCode or Anthropic teams. Based on the MIT-licensed [sst/opencode](https://github.com/sst/opencode) VS Code extension.
+
+## Features
+
+- **Claude-themed sidebar** — the OpenCode web UI runs inside VS Code's secondary (right) sidebar with a custom `claude` palette, so it feels like a native companion panel.
+- **Zero-config connection** — auto-discovers a running OpenCode service, or starts one in the background (`opencode serve --service`) when none is registered. Graceful offline recovery with exponential-backoff retries.
+- **Quick Launch** — `Ctrl+Esc` (`Cmd+Esc` on macOS) focuses the sidebar instantly.
+- **New Session** — `Ctrl+Shift+Esc` (`Cmd+Shift+Esc`) or the `+` title-bar button starts a fresh session.
+- **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
+- **File references** — `Ctrl+Alt+K` (`Cmd+Option+K`) inserts the active selection as an `@file#37-42` mention into the prompt.
+- **Fix with OpenCode** — a lightbulb quick fix on any error/warning diagnostic sends the message and surrounding code straight into the agent prompt.
+- **Selection commands** — right-click to *Explain*, *Generate Unit Tests*, or *Review Code* with OpenCode.
+
+## Requirements
+
+- The [OpenCode CLI](https://opencode.ai) on your PATH (the extension starts it for you if it isn't running).
+- VS Code 1.94 or newer.
+
+## Keyboard shortcuts
+
+| Action | Windows / Linux | macOS |
+| --- | --- | --- |
+| Focus the OpenCode sidebar | `Ctrl+Esc` | `Cmd+Esc` |
+| New terminal session | `Ctrl+Shift+Esc` | `Cmd+Shift+Esc` |
+| Insert `@file#line` reference | `Ctrl+Alt+K` | `Cmd+Option+K` |
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `opencode-for-vs-code.serverUrl` | `""` | URL of an OpenCode server to use. Leave empty to auto-discover or auto-start the local service. |
+
+## Development
+
+1. Clone the repo and run `npm install`.
+2. Press `F5` (Run Extension) to launch a Development Host with the extension loaded.
+3. Package a VSIX: `npm run package && npx vsce package`.
+
+## Attribution & license
+
+This project is a fork of the official OpenCode VS Code extension ([sst/opencode](https://github.com/sst/opencode), `sdks/vscode`), extended with a Claude-themed embedded sidebar, a webview bridge for prompt injection, service auto-start with offline recovery, status-bar model reporting, and editor quick fixes.
+
+Licensed under the MIT License — see [LICENSE](LICENSE).
