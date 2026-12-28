@@ -16,6 +16,9 @@ const VIEW_ID = "opencode-for-vs-code.sidebar"
 // Local loopback origin that fronts the running OpenCode web UI with the Claude palette.
 // The port is fixed so the web UI's localStorage (theme choice, settings) survives restarts.
 const ASSETS_PORT = 38917
+// WSL can share loopback ports with Windows, so remote windows use their own range.
+const REMOTE_ASSETS_PORT = 38927
+const ASSETS_PORT_ATTEMPTS = 10
 const PALETTE_ID = "claude"
 
 const PALETTE_SEED_JS = `/* palette-seed.js — seeds the Rune settings theme from ?palette=<id> before the app boots.
@@ -1076,12 +1079,13 @@ export class LocalAssetsServer {
           resolve(typeof address === "object" && address !== null ? address.port : port)
         })
       })
-    let port: number
-    try {
-      port = await listen(ASSETS_PORT)
-    } catch {
-      port = await listen(0)
+    // Prefer a small fixed range over a random port: a new port is a new origin with empty localStorage.
+    const base = vscode.env.remoteName === undefined ? ASSETS_PORT : REMOTE_ASSETS_PORT
+    let port: number | undefined
+    for (let offset = 0; port === undefined && offset < ASSETS_PORT_ATTEMPTS; offset++) {
+      port = await listen(base + offset).catch(() => undefined)
     }
+    port ??= await listen(0)
     this.server = server
     return `http://127.0.0.1:${port}`
   }
@@ -1220,6 +1224,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private retryDelay = 3000
   private retryTimer: ReturnType<typeof setTimeout> | undefined
   private bridgeReady = false
+  private openedWorkspaceSession = false
   private readonly bridgeWaiters = new Set<() => void>()
   private modelTimer: ReturnType<typeof setInterval> | undefined
   private modelLabel: string | undefined
@@ -1291,8 +1296,11 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.startModelPolling(server)
     const local = await this.assets.attach(server.url)
     if (this.view !== view || generation !== this.generation) return
-    const url = await frameUrl(local, server)
+    // Only on the first load, so a later refresh does not switch away from the open session.
+    const session = this.openedWorkspaceSession ? undefined : await latestWorkspaceSession(server)
+    const url = await frameUrl(local, server, session)
     if (this.view !== view || generation !== this.generation) return
+    this.openedWorkspaceSession = true
     view.webview.html = webviewHtml(url, local)
   }
 
@@ -1796,11 +1804,35 @@ async function connectUrl(server: Server): Promise<string> {
   return url.toString()
 }
 
+// The web UI opens in the home folder when it has no stored tabs, which hides the workspace's sessions.
+async function latestWorkspaceSession(server: Server): Promise<string | undefined> {
+  const folder = vscode.workspace.workspaceFolders?.find((item) => item.uri.scheme === "file")?.uri.fsPath
+  if (folder === undefined) return undefined
+  const url = new URL("/api/session", server.url)
+  // VS Code lowercases Windows drive letters; OpenCode matches the directory case-sensitively.
+  url.searchParams.set("directory", folder.replace(/^[a-z](?=:)/, (drive) => drive.toUpperCase()))
+  const body = await fetch(url, {
+    headers: server.password === undefined ? undefined : { authorization: authorization(server.password) },
+    signal: AbortSignal.timeout(3000),
+  })
+    .then((response): Promise<unknown> => (response.ok ? response.json() : Promise.resolve(undefined)))
+    .catch(() => undefined)
+  const data = (body as { data?: unknown } | undefined)?.data
+  if (!Array.isArray(data)) return undefined
+  const sessions = data as { id?: unknown; parentID?: unknown; time?: { updated?: unknown } }[]
+  const updated = (item: (typeof sessions)[number]) => (typeof item.time?.updated === "number" ? item.time.updated : 0)
+  const latest = sessions
+    .filter((item) => typeof item.id === "string" && !item.parentID)
+    .sort((a, b) => updated(b) - updated(a))[0]
+  return latest?.id as string | undefined
+}
+
 // Loads the patched web UI from the extension's loopback origin, pointed at the running server.
-async function frameUrl(local: string, server: Server): Promise<string> {
+async function frameUrl(local: string, server: Server, session?: string): Promise<string> {
   const url = new URL(local)
   url.searchParams.set("server", server.url)
   url.searchParams.set("palette", PALETTE_ID)
+  if (session !== undefined) url.searchParams.set("session", session)
   const hash = await pairingHash(server)
   if (hash !== undefined) url.hash = hash
   return url.toString()
