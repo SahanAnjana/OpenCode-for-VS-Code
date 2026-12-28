@@ -17,6 +17,8 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 - **Quick Launch** — `Ctrl+Esc` (`Cmd+Esc` on macOS) focuses the sidebar instantly.
 - **New Session** — `Ctrl+Shift+Esc` (`Cmd+Shift+Esc`) or the `+` title-bar button starts a fresh session.
 - **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
+
+- **MCP status strip** — a thin bar above the chat shows every connected MCP server (e.g. OpenCode Browse) with one-click **Disconnect** / **Reconnect**, straight from the sidebar. Hidden when no MCP servers are configured.
 - **File references** — `Ctrl+Alt+K` (`Cmd+Option+K`) inserts the active selection as an `@file#37-42` mention into the prompt.
 - **Fix with OpenCode** — a lightbulb quick fix on any error/warning diagnostic sends the message and surrounding code straight into the agent prompt.
 - **Selection commands** — right-click to *Explain*, *Generate Unit Tests*, or *Review Code* with OpenCode.

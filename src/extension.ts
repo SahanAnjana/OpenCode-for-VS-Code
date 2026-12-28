@@ -161,6 +161,9 @@ type Server = {
   password?: string
 }
 
+// One row of the MCP status strip: a server name and its connection status from `GET /api/mcp`.
+type McpChip = { name: string; status: string }
+
 type BridgeRequest = { type: "opencode:new-session" } | { type: "opencode:insert-text"; text: string }
 
 type Registration = {
@@ -571,6 +574,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private readonly bridgeWaiters = new Set<() => void>()
   private modelTimer: ReturnType<typeof setInterval> | undefined
   private modelLabel: string | undefined
+  private mcpServer: Server | undefined
+  private mcpTimer: ReturnType<typeof setInterval> | undefined
+  private mcpJson: string | undefined
+  private mcpServers: McpChip[] | undefined
   private installTried = false
   private installing: Promise<string | undefined> | undefined
   private cliMissing = false
@@ -599,6 +606,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       if (this.view === view) this.view = undefined
       this.clearRetry()
       this.stopModelPolling()
+      this.stopMcpPolling()
     })
     view.onDidChangeVisibility(() => {
       if (view.visible && this.offline) void this.refresh()
@@ -631,17 +639,20 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       this.offline = true
       this.setStatus("offline")
       this.stopModelPolling()
+      this.stopMcpPolling()
       view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
       this.scheduleRetry(view)
       return
     }
     this.setStatus("online", server.url)
     this.startModelPolling(server)
+    this.startMcpPolling(server)
     const local = await this.assets.attach(server.url)
     if (this.view !== view || generation !== this.generation) return
     const url = await frameUrl(local, server)
     if (this.view !== view || generation !== this.generation) return
     view.webview.html = webviewHtml(url, local)
+    this.postMcpStrip(view)
   }
 
   // First run on a machine with no OpenCode at all: resolve the CLI (PATH first, then the copy this
@@ -794,6 +805,65 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.modelLabel = undefined
   }
 
+  // The strip lists the server's MCP servers (OpenCode Browse and friends) so a connected browser
+  // tool is visible from the chat and can be disconnected without leaving the sidebar.
+  private startMcpPolling(server: Server) {
+    this.stopMcpPolling()
+    this.mcpServer = server
+    void this.pollMcp()
+    this.mcpTimer = setInterval(() => void this.pollMcp(), 10_000)
+  }
+
+  private stopMcpPolling() {
+    if (this.mcpTimer === undefined) return
+    clearInterval(this.mcpTimer)
+    this.mcpTimer = undefined
+    this.mcpServer = undefined
+  }
+
+  private async pollMcp() {
+    const server = this.mcpServer
+    if (server === undefined) return
+    const servers = await listMcpServers(server)
+    // Transient failures keep the previous strip; the next tick retries.
+    if (servers === undefined) return
+    const json = JSON.stringify(servers)
+    if (json === this.mcpJson) return
+    this.mcpJson = json
+    this.mcpServers = servers
+    const view = this.view
+    if (view !== undefined) void view.webview.postMessage({ source: "opencode-strip", type: "mcp", servers })
+  }
+
+  // The webview replaces its html on every refresh, so the cached strip is re-sent once the new
+  // document is in place.
+  private postMcpStrip(view: vscode.WebviewView) {
+    if (this.mcpServers !== undefined) {
+      void view.webview.postMessage({ source: "opencode-strip", type: "mcp", servers: this.mcpServers })
+    }
+  }
+
+  // Disconnect/Reconnect from the strip. These runtime endpoints override the config until restart;
+  // the poll that follows repaints the strip with the new status.
+  private async mcpAction(name: string, action: "connect" | "disconnect") {
+    const server = this.mcpServer ?? (await discoverServer())
+    if (server === undefined) return
+    const url = new URL(`/api/experimental/mcp/${encodeURIComponent(name)}/${action}`, server.url)
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: server.password === undefined ? undefined : { authorization: authorization(server.password) },
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `OpenCode: could not ${action} the "${name}" MCP server: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    await this.pollMcp()
+  }
+
   private onMessage(message: unknown) {
     if (typeof message !== "object" || message === null) return
     const type = (message as { type?: unknown }).type
@@ -802,6 +872,12 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     if (type === "install") void this.installNow()
     if (type === "docs") void vscode.env.openExternal(vscode.Uri.parse("https://opencode.ai/docs"))
     if (type === "terminal") void vscode.commands.executeCommand("opencode-for-vs-code.openTerminal")
+    if (type === "mcp-action") {
+      const { server, action } = message as { server?: unknown; action?: unknown }
+      if (typeof server === "string" && (action === "disconnect" || action === "connect")) {
+        void this.mcpAction(server, action)
+      }
+    }
   }
 
   private clearRetry() {
@@ -1158,6 +1234,27 @@ function escapeHtml(input: string) {
   return input.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+// `GET /api/mcp` without a location query: the server's default location is where the globally
+// configured MCP servers live; a foreign location[directory] resolves an empty per-project set.
+async function listMcpServers(server: Server): Promise<McpChip[] | undefined> {
+  try {
+    const response = await fetch(new URL("/api/mcp", server.url), {
+      headers: server.password === undefined ? undefined : { authorization: authorization(server.password) },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!response.ok) return undefined
+    const parsed = (await response.json()) as { data?: { name?: unknown; status?: { status?: unknown } }[] }
+    if (!Array.isArray(parsed.data)) return undefined
+    return parsed.data.flatMap((entry) =>
+      typeof entry.name === "string" && entry.name !== ""
+        ? [{ name: entry.name, status: typeof entry.status?.status === "string" ? entry.status.status : "unknown" }]
+        : [],
+    )
+  } catch {
+    return undefined
+  }
+}
+
 function webviewHtml(url: string, localOrigin: string) {
   const nonce = randomNonce()
   const origin = new URL(localOrigin).origin
@@ -1169,7 +1266,18 @@ function webviewHtml(url: string, localOrigin: string) {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; frame-src ${origin}; script-src 'nonce-${nonce}'">
 <style nonce="${nonce}">
   html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: var(--vscode-sideBar-background); }
-  #frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; opacity: 0; transition: opacity 120ms ease-out; }
+  body { display: flex; flex-direction: column; }
+  #strip { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 4px 8px; box-sizing: border-box; background: var(--vscode-sideBarSectionHeader-background, rgba(128,128,128,0.08)); border-bottom: 1px solid rgba(128,128,128,0.15); font: 11px/16px var(--vscode-font-family); overflow-x: auto; scrollbar-width: none; }
+  #strip[hidden] { display: none; }
+  #strip::-webkit-scrollbar { display: none; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 3px 1px 7px; border: 1px solid rgba(128,128,128,0.3); border-radius: 999px; white-space: nowrap; }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: #8a8a8a; flex: 0 0 auto; }
+  .chip .dot.on { background: #3fa66a; }
+  .chip .dot.warn { background: #d9a13f; }
+  .chip .name { color: var(--vscode-foreground); }
+  .chip button { border: 0; background: none; padding: 0 4px; border-radius: 6px; font: inherit; color: #d97757; cursor: pointer; }
+  .chip button:hover { background: rgba(217,119,87,0.14); }
+  #frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; opacity: 0; transition: opacity 120ms ease-out; }
   #frame.ready { opacity: 1; }
   #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--vscode-descriptionForeground); font: 12px/18px var(--vscode-font-family); }
   #loading.hidden { display: none; }
@@ -1179,6 +1287,7 @@ function webviewHtml(url: string, localOrigin: string) {
 </head>
 <body>
   <div id="loading" role="status"><span class="spark" aria-hidden="true">✦</span><span>Connecting to OpenCode…</span></div>
+  <div id="strip" hidden></div>
   <iframe id="frame" src="${escapeHtml(url)}" allow="clipboard-read; clipboard-write; fullscreen; autoplay" referrerpolicy="no-referrer"></iframe>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi()
@@ -1214,10 +1323,48 @@ function webviewHtml(url: string, localOrigin: string) {
         }
         return
       }
-      if (!data || typeof data !== "object" || data.source !== "opencode-host") return
+      if (!data || typeof data !== "object") return
+      if (data.source === "opencode-strip" && data.type === "mcp") {
+        renderStrip(data.servers)
+        return
+      }
+      if (data.source !== "opencode-host") return
       queue.push(data)
       flush()
     })
+
+    // MCP status strip: one chip per server (OpenCode Browse and friends) with a one-click
+    // Disconnect/Reconnect. Hidden entirely while the server reports no MCP servers.
+    function renderStrip(servers) {
+      const strip = document.getElementById("strip")
+      const list = Array.isArray(servers)
+        ? servers.filter((s) => s && typeof s.name === "string")
+        : []
+      strip.replaceChildren()
+      if (list.length === 0) {
+        strip.hidden = true
+        return
+      }
+      strip.hidden = false
+      for (const s of list) {
+        const connected = s.status === "connected"
+        const chip = document.createElement("span")
+        chip.className = "chip"
+        const dot = document.createElement("span")
+        dot.className = "dot" + (connected ? " on" : s.status === "pending" || s.status === "needs_auth" ? " warn" : "")
+        const name = document.createElement("span")
+        name.className = "name"
+        name.textContent = s.name
+        const button = document.createElement("button")
+        button.textContent = connected ? "Disconnect" : "Reconnect"
+        button.title = \`MCP server · \${s.status}\`
+        button.addEventListener("click", () =>
+          vscode.postMessage({ type: "mcp-action", server: s.name, action: connected ? "disconnect" : "connect" }),
+        )
+        chip.append(dot, name, button)
+        strip.append(chip)
+      }
+    }
   </script>
 </body>
 </html>`
