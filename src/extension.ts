@@ -374,7 +374,8 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
   }
 
   // The composer is absolutely positioned by the app and grows while typing, so the bar follows it
-  // every frame, writing styles only when something actually moved.
+  // every frame, writing styles only when something actually moved. It hides while an app drawer, menu
+  // or picker (exposed through ARIA roles) covers that area.
   function frame() {
     try {
       tick();
@@ -398,7 +399,7 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
     var overlap = false;
     if (!isSlashCommand && rect) {
       var stripTop = rect.top - 28;
-      var pops = document.querySelectorAll(".autocomplete, .suggestions, [role=listbox], .dropdown-menu");
+      var pops = document.querySelectorAll("[role=dialog], [role=alertdialog], [role=menu], [role=listbox], .autocomplete, .suggestions, .dropdown-menu");
       for (var p = 0; p < pops.length; p++) {
         var pr = pops[p].getBoundingClientRect();
         if (pr.width > 0 && pr.height > 0 && pr.bottom > stripTop && pr.top < rect.bottom) { overlap = true; break; }
@@ -724,7 +725,7 @@ const ERROR_HINT_JS = `/* error-hint.js — suggests switching models when the o
     // Rune renders the UI on a canvas: the real textarea lives at the body level, not under #composer.
     var textarea = document.querySelector('textarea[aria-label="Prompt"], textarea');
     if (textarea && textarea.value && textarea.value.trimLeft().startsWith("/")) return true;
-    var pops = document.querySelectorAll(".autocomplete, .suggestions, [role=listbox], .dropdown-menu");
+    var pops = document.querySelectorAll("[role=dialog], [role=alertdialog], [role=menu], [role=listbox], .autocomplete, .suggestions, .dropdown-menu");
     for (var i = 0; i < pops.length; i++) {
       var r = pops[i].getBoundingClientRect();
       if (r.width > 0 && r.height > 0 && r.bottom > top && r.top < rect.bottom) return true;
