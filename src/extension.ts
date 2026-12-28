@@ -174,6 +174,7 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
   var busy = false;
   var lastJson = "";
   var lastPos = "";
+  var lastURLSession = null;
 
   function cssText() {
     return (
@@ -245,22 +246,37 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
     return directory ? "?location%5Bdirectory%5D=" + encodeURIComponent(directory) : "";
   }
 
+  // The web app mirrors the open session into the page URL (?session=<id>), so the strip follows
+  // exactly the session on screen. (/api/session/active only lists turns that are running.)
+  function urlSessionID() {
+    try {
+      var sid = new URLSearchParams(location.search).get("session");
+      return typeof sid === "string" && sid !== "" ? sid : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function refreshSession() {
-    return api("/api/session/active").then(function (parsed) {
-      var data = parsed && parsed.data;
-      var sid = data && typeof data === "object" ? Object.keys(data)[0] : undefined;
-      if (typeof sid !== "string" || sid === "") {
-        sessionID = null;
-        directory = null;
-        return null;
+    var sid = urlSessionID();
+    if (sid === null) {
+      sessionID = null;
+      directory = null;
+      servers = [];
+      lastJson = "";
+      return Promise.resolve(null);
+    }
+    if (sid === sessionID && directory !== null) return Promise.resolve(directory);
+    return api("/api/session/" + encodeURIComponent(sid)).then(function (detail) {
+      var loc = detail && detail.data && detail.data.location;
+      var dir = loc && typeof loc.directory === "string" ? loc.directory : null;
+      if (sid !== sessionID) {
+        servers = [];
+        lastJson = "";
       }
-      if (sid === sessionID && directory !== null) return directory;
       sessionID = sid;
-      return api("/api/session/" + encodeURIComponent(sid)).then(function (detail) {
-        var loc = detail && detail.data && detail.data.location;
-        directory = loc && typeof loc.directory === "string" ? loc.directory : null;
-        return directory;
-      });
+      directory = dir;
+      return directory;
     });
   }
 
@@ -282,6 +298,7 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
   function poll() {
     refreshSession()
       .then(function () {
+        if (sessionID === null) return undefined;
         return refreshMcp();
       })
       .catch(function () {
@@ -363,11 +380,17 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
   }
 
   function tick() {
+    var sid = urlSessionID();
+    if (sid !== lastURLSession) {
+      lastURLSession = sid;
+      poll();
+    }
     var composer = document.getElementById("composer");
     var bar = ensureBar();
     if (bar === undefined) return;
     var rect = composer !== null ? composer.getBoundingClientRect() : null;
-    var textarea = composer ? composer.querySelector("textarea") : null;
+    // Rune renders the UI on a canvas: the real textarea lives at the body level, not under #composer.
+    var textarea = document.querySelector('textarea[aria-label="Prompt"], textarea');
     var isSlashCommand = textarea && textarea.value && textarea.value.trimLeft().startsWith("/");
     var overlap = false;
     if (!isSlashCommand && rect) {
@@ -378,7 +401,7 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
         if (pr.width > 0 && pr.height > 0 && pr.bottom > stripTop && pr.top < rect.bottom) { overlap = true; break; }
       }
     }
-    if (composer === null || rect === null || sessionID === null || servers.length === 0 || isSlashCommand || overlap) {
+    if (composer === null || rect === null || sid === null || sid !== sessionID || servers.length === 0 || isSlashCommand || overlap) {
       if (bar.style.display !== "none") bar.style.display = "none";
       return;
     }
@@ -405,9 +428,368 @@ const MCP_STRIP_JS = `/* mcp-strip.js — session-scoped MCP strip above the com
     if (bar.style.display !== "flex") bar.style.display = "flex";
   }
 
+  lastURLSession = urlSessionID();
   requestAnimationFrame(frame);
   poll();
   setInterval(poll, POLL_MS);
+})();
+`
+
+// The companion above the MCP strip: when the session open in the sidebar ends a turn with a
+// provider error (rate limit, quota, outage, bad credentials, missing model...), offer a one-click
+// "Switch model" button that opens the web UI's own model picker. The app renders its timeline on
+// a WASM canvas, so chat errors cannot be decorated in place; the suggestion is drawn as a small
+// DOM bar riding above the composer instead. State comes from the server's message list for the
+// session id in the page URL (the same ?session=<id> the web app keeps up to date).
+const ERROR_HINT_JS = `/* error-hint.js — suggests switching models when the open session's last turn failed. */
+(function () {
+  "use strict";
+  var BAR_ID = "ocfc-error-hint";
+  var POLL_MS = 2000;
+  var bar = undefined;
+  var sessionID = null;
+  var seenSession = null;
+  var sessionModel = "";
+  var failure = null;
+  var dismissedID = null;
+  var lastJSON = "";
+  var lastKey = "";
+  var inflight = false;
+  var mac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
+
+  function cssText() {
+    return (
+      "#" + BAR_ID + "{position:fixed;z-index:2147483001;display:none;align-items:center;gap:6px;box-sizing:border-box;padding:2px 4px 2px 8px;border-radius:8px;font:11px/16px -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;white-space:nowrap;overflow:hidden;}" +
+      "#" + BAR_ID + ".dark{background:rgba(30,26,20,0.92);border:1px solid rgba(217,161,63,0.5);color:#f1e6d0;backdrop-filter:blur(8px);}" +
+      "#" + BAR_ID + ".light{background:rgba(255,248,235,0.96);border:1px solid rgba(191,128,24,0.5);color:#3d2e12;backdrop-filter:blur(8px);}" +
+      "#" + BAR_ID + " .ocfc-warn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:14px;height:14px;border-radius:50%;background:#d9a13f;color:#201607;font:700 10px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;}" +
+      "#" + BAR_ID + " .ocfc-msg{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:500;}" +
+      "#" + BAR_ID + " .ocfc-switch{flex:0 0 auto;border:0;border-radius:999px;padding:1px 8px;background:#d97757;color:#fff;font:inherit;font-weight:600;cursor:pointer;}" +
+      "#" + BAR_ID + " .ocfc-switch:hover{background:#c86545;}" +
+      "#" + BAR_ID + " .ocfc-dismiss{flex:0 0 auto;border:0;background:none;padding:0 4px;font:13px/14px inherit;color:inherit;opacity:0.6;cursor:pointer;}" +
+      "#" + BAR_ID + " .ocfc-dismiss:hover{opacity:1;}"
+    );
+  }
+
+  function injectStyle() {
+    var head = document.head || document.documentElement;
+    if (!head) return false;
+    var el = document.createElement("style");
+    el.textContent = cssText();
+    head.appendChild(el);
+    return true;
+  }
+
+  // Same pairing-session Basic auth the strip uses; the server accepts it wherever the password works.
+  function sessionToken() {
+    try {
+      var map = JSON.parse(localStorage.getItem("opencode-rune.signin") || "{}");
+      var url = "";
+      try {
+        url = new URLSearchParams(location.search).get("server") || "";
+      } catch (e) {}
+      if (url && typeof map[url] === "string") return map[url];
+      var keys = Object.keys(map);
+      return keys.length === 1 && typeof map[keys[0]] === "string" ? map[keys[0]] : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function authHeaders() {
+    var token = sessionToken();
+    if (token === undefined) return undefined;
+    try {
+      return { authorization: "Basic " + btoa("opencode:" + token) };
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function api(path) {
+    var headers = authHeaders();
+    return fetch(path, headers === undefined ? undefined : { headers: headers }).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.status === 204 ? null : response.json();
+    });
+  }
+
+  function urlSessionID() {
+    try {
+      var sid = new URLSearchParams(location.search).get("session");
+      return typeof sid === "string" && sid !== "" ? sid : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function modelName(model) {
+    if (!model || typeof model !== "object") return "";
+    var provider = typeof model.providerID === "string" ? model.providerID : "";
+    var id = typeof model.id === "string" ? model.id : "";
+    if (provider && id) return provider + "/" + id;
+    return id || provider;
+  }
+
+  // Which failures are worth a model switch: every provider-side error, any HTTP 4xx/5xx, and
+  // transport/quota wording even when the server labels the error "unknown".
+  function qualifies(error) {
+    if (!error || typeof error !== "object") return false;
+    var type = typeof error.type === "string" ? error.type : "";
+    if (type.indexOf("provider.") === 0) return true;
+    var status = typeof error.status === "number" ? error.status : 0;
+    if (status >= 400 && status <= 599) return true;
+    var message = typeof error.message === "string" ? error.message : "";
+    return /rate.?limit|too many requests|quota|overloaded|capacity|try again|unavailable|econn|timed out|http 4[0-9][0-9]|http 5[0-9][0-9]/i.test(message);
+  }
+
+  function failureLabel(error) {
+    var type = typeof error.type === "string" ? error.type : "";
+    var status = typeof error.status === "number" ? error.status : 0;
+    var message = typeof error.message === "string" ? error.message : "";
+    if (type === "provider.rate-limit" || status === 429 || /rate.?limit|too many requests/i.test(message)) return "Rate limited";
+    if (status === 402 || /free-limit|go-limit|go-access|go-active|budget-limit|chatgpt-limit|chatgpt-workspace-limit/.test(type) || /quota|usage limit|spend limit|insufficient/i.test(message)) return "Usage limit reached";
+    if (type === "provider.auth" || status === 401 || status === 403) return "Sign-in failed";
+    if (type === "provider.no-route" || status === 404 || /model unavailable|not found/i.test(message)) return "Model unavailable";
+    if (type === "provider.transport" || type === "provider.timeout" || /econn|timed out|reach the/i.test(message)) return "Provider unreachable";
+    if (type === "provider.invalid-request") return "Request rejected";
+    if (status >= 500) return "Provider unavailable";
+    return "Provider error";
+  }
+
+  // The newest message is the failed idle marker (or, while the app retries or right before the
+  // marker lands, an assistant step carrying the error). A newer prompt, model switch or
+  // successful turn clears the suggestion.
+  function inspect(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return null;
+    var latest = messages[0];
+    if (!latest || typeof latest !== "object") return null;
+    var error = null;
+    var model = null;
+    if (latest.type === "idle" && latest.outcome === "failed" && latest.error) {
+      error = latest.error;
+      for (var i = 1; i < messages.length; i++) {
+        var previous = messages[i];
+        if (previous && previous.type === "assistant" && previous.error) {
+          model = previous.model || null;
+          break;
+        }
+      }
+    } else if (latest.type === "assistant" && latest.finish === "error" && latest.error) {
+      error = latest.error;
+      model = latest.model || null;
+    } else if (latest.type === "assistant" && latest.retry && latest.retry.error) {
+      error = latest.retry.error;
+      model = latest.model || null;
+    } else {
+      return null;
+    }
+    if (!qualifies(error)) return null;
+    return {
+      id: typeof latest.id === "string" ? latest.id : "",
+      label: failureLabel(error),
+      status: typeof error.status === "number" ? error.status : 0,
+      message: typeof error.message === "string" ? error.message : "",
+      model: modelName(model),
+    };
+  }
+
+  function setFailure(next) {
+    var key = next ? next.id + "|" + next.label + "|" + next.status + "|" + next.message + "|" + next.model : "";
+    if (key === lastJSON) return;
+    lastJSON = key;
+    failure = next;
+    lastKey = "";
+  }
+
+  function refresh() {
+    var sid = urlSessionID();
+    if (sid === null) {
+      sessionID = null;
+      sessionModel = "";
+      setFailure(null);
+      return;
+    }
+    if (inflight) return;
+    inflight = true;
+    if (sid !== sessionID) {
+      sessionID = sid;
+      sessionModel = "";
+      dismissedID = null;
+      setFailure(null);
+      api("/api/session/" + encodeURIComponent(sid)).then(function (parsed) {
+        if (sid !== sessionID) return;
+        var data = parsed && parsed.data;
+        sessionModel = modelName(data && data.model);
+        lastKey = "";
+      }).catch(function () {});
+    }
+    api("/api/session/" + encodeURIComponent(sid) + "/message?limit=4")
+      .then(function (parsed) {
+        if (sid === sessionID && sid === urlSessionID()) setFailure(inspect(parsed && parsed.data));
+      })
+      .catch(function () {
+        // Transient failures keep the previous state; the next refresh retries.
+      })
+      .then(function () {
+        inflight = false;
+        if (urlSessionID() !== sessionID) refresh();
+      });
+  }
+
+  // The picker's shortcut is mod+' (Ctrl+' on Windows/Linux, Cmd+' on macOS) in the app's keymap.
+  // Rune only routes keys while one of its fields holds focus, so focus the prompt textarea first.
+  function openModelPicker() {
+    try {
+      window.focus();
+    } catch (e) {}
+    var field = document.querySelector('textarea[aria-label="Prompt"], textarea');
+    if (field && typeof field.focus === "function") {
+      try {
+        field.focus();
+      } catch (e) {}
+    }
+    var target = document.activeElement || document.body || document.documentElement;
+    if (!target || typeof target.dispatchEvent !== "function") return;
+    var init = {
+      key: "'",
+      code: "Quote",
+      keyCode: 222,
+      which: 222,
+      ctrlKey: !mac,
+      metaKey: mac,
+      bubbles: true,
+      cancelable: true,
+    };
+    target.dispatchEvent(new KeyboardEvent("keydown", init));
+    target.dispatchEvent(new KeyboardEvent("keyup", init));
+  }
+
+  function ensureBar() {
+    if (bar !== undefined && bar.isConnected) return bar;
+    if (bar === undefined && !injectStyle()) return undefined;
+    if (bar === undefined) {
+      bar = document.createElement("div");
+      bar.id = BAR_ID;
+      bar.setAttribute("role", "status");
+      bar.setAttribute("aria-live", "polite");
+      var warn = document.createElement("span");
+      warn.className = "ocfc-warn";
+      warn.setAttribute("aria-hidden", "true");
+      warn.textContent = "!";
+      var msg = document.createElement("span");
+      msg.className = "ocfc-msg";
+      var sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = "ocfc-switch";
+      sw.textContent = "Switch model";
+      sw.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (failure) dismissedID = failure.id;
+        lastKey = "";
+        openModelPicker();
+      });
+      var dis = document.createElement("button");
+      dis.type = "button";
+      dis.className = "ocfc-dismiss";
+      dis.textContent = "×";
+      dis.title = "Dismiss";
+      dis.setAttribute("aria-label", "Dismiss suggestion");
+      dis.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (failure) dismissedID = failure.id;
+        lastKey = "";
+      });
+      bar.appendChild(warn);
+      bar.appendChild(msg);
+      bar.appendChild(sw);
+      bar.appendChild(dis);
+    }
+    document.body.appendChild(bar);
+    return bar;
+  }
+
+  function schemeClass() {
+    var scheme = document.documentElement ? document.documentElement.getAttribute("data-scheme") : null;
+    return scheme === "light" ? "light" : "dark";
+  }
+
+  // The slash-command menu (and any other popup) owns the area above the composer: step aside.
+  function popupOpen(rect, top) {
+    // Rune renders the UI on a canvas: the real textarea lives at the body level, not under #composer.
+    var textarea = document.querySelector('textarea[aria-label="Prompt"], textarea');
+    if (textarea && textarea.value && textarea.value.trimLeft().startsWith("/")) return true;
+    var pops = document.querySelectorAll(".autocomplete, .suggestions, [role=listbox], .dropdown-menu");
+    for (var i = 0; i < pops.length; i++) {
+      var r = pops[i].getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom > top && r.top < rect.bottom) return true;
+    }
+    return false;
+  }
+
+  function tick() {
+    var sid = urlSessionID();
+    if (sid !== seenSession) {
+      seenSession = sid;
+      refresh();
+    }
+    var composer = document.getElementById("composer");
+    var el = ensureBar();
+    if (el === undefined) return;
+    var rect = composer !== null ? composer.getBoundingClientRect() : null;
+    var visible = failure !== null && failure.id !== dismissedID && sid !== null && rect !== null;
+    var height = 28;
+    var top = 0;
+    if (visible) {
+      // Stack above the MCP strip while that bar is on screen, otherwise hug the composer.
+      var strip = document.getElementById("ocfc-mcp-strip");
+      var stripActive = strip !== null && strip.isConnected && strip.style.display !== "none";
+      var anchor = stripActive ? strip.getBoundingClientRect().top : rect.top;
+      top = Math.max(anchor - height - 4, 2);
+      if (rect.width < 10 || rect.height < 10 || rect.bottom < 0 || rect.top > window.innerHeight || popupOpen(rect, top)) {
+        visible = false;
+      }
+    }
+    if (!visible) {
+      if (el.style.display !== "none") el.style.display = "none";
+      return;
+    }
+    var model = failure.model || sessionModel;
+    var wide = Math.round(rect.width) >= 340;
+    var text = failure.label;
+    if (wide && failure.status > 0) text += " (HTTP " + failure.status + ")";
+    if (wide && model) text += " · " + model;
+    var key = Math.round(rect.left) + ":" + Math.round(top) + ":" + Math.round(rect.width) + ":" + schemeClass() + ":" + text + ":" + failure.message.slice(0, 400);
+    if (key !== lastKey) {
+      lastKey = key;
+      el.className = schemeClass();
+      el.style.left = Math.round(rect.left) + "px";
+      el.style.top = Math.round(top) + "px";
+      el.style.width = Math.round(rect.width) + "px";
+      el.querySelector(".ocfc-msg").textContent = text;
+      el.querySelector(".ocfc-switch").title = "Open the model picker (" + (mac ? "Cmd+'" : "Ctrl+'") + ")";
+      el.title = failure.message ? failure.message.slice(0, 600) : text;
+    }
+    if (el.style.display !== "flex") el.style.display = "flex";
+  }
+
+  function frame() {
+    try {
+      tick();
+    } catch (e) {}
+    requestAnimationFrame(frame);
+  }
+
+  seenSession = urlSessionID();
+  requestAnimationFrame(frame);
+  refresh();
+  setInterval(refresh, POLL_MS);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refresh();
+  });
+  window.addEventListener("focus", refresh);
 })();
 `
 
@@ -638,9 +1020,9 @@ class FixWithOpenCodeProvider implements vscode.CodeActionProvider {
 }
 
 // Serves the running server's web UI from a loopback origin we control, patching only:
-//   - `/`            → injects palette-seed.js, sidebar-bridge.js and mcp-strip.js so new sessions
-//                       default to the Claude palette and the session-scoped MCP strip rides above
-//                       the composer
+//   - `/`            → injects palette-seed.js, sidebar-bridge.js, mcp-strip.js and error-hint.js so new
+//                       sessions default to the Claude palette, the session-scoped MCP strip rides above
+//                       the composer, and provider errors offer a Switch model action
 //   - `/themes.json` → adds the "claude" theme (unshipped in the installed CLI's catalog)
 //   - `/api/*`       → proxied with all methods and headers, so the in-page strip can read MCP
 //                       status and toggle connections with the app's own session token
@@ -729,6 +1111,9 @@ export class LocalAssetsServer {
       if (pathname === "/mcp-strip.js") {
         return send(res, method, 200, "text/javascript; charset=utf-8", MCP_STRIP_JS, { "cache-control": "no-store" })
       }
+      if (pathname === "/error-hint.js") {
+        return send(res, method, 200, "text/javascript; charset=utf-8", ERROR_HINT_JS, { "cache-control": "no-store" })
+      }
       if (pathname === "/themes.json") {
         return send(res, method, 200, "application/json; charset=utf-8", await this.catalog(), {
           "cache-control": "no-store",
@@ -754,7 +1139,7 @@ export class LocalAssetsServer {
     if (!response.ok) throw new Error(`web UI responded ${response.status}`)
     const html = await response.text()
     const tag =
-      '<script src="palette-seed.js"></script><script src="sidebar-bridge.js"></script><script src="mcp-strip.js"></script>'
+      '<script src="palette-seed.js"></script><script src="sidebar-bridge.js"></script><script src="mcp-strip.js"></script><script src="error-hint.js"></script>'
     const boot = /<script\b[^>]*\bsrc="boot\.js[^"]*"[^>]*>/
     const body = boot.test(html) ? html.replace(boot, (match) => `${tag}${match}`) : html.replace(/<\/head>/i, `${tag}</head>`)
     const csp = response.headers.get("content-security-policy") ?? undefined

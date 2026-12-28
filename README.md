@@ -19,6 +19,7 @@ A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) a
 - **Status bar intelligence** — shows the model of your most recent session (e.g. `✦ OpenCode • anthropic/claude-...`), refreshed from the server while connected.
 
 - **MCP status strip** — a bar right above the chat's text input shows the MCP servers of the session you're in (e.g. **Edge Browser** / Browse) with one-click **Disconnect** / **Connect**, Claude-Code style. It follows the active session and its project's resolved MCP config, hides when the session has none, and steps out of the way while the `/` command menu is open.
+- **Model-switch suggestions** — when a turn fails with a provider error (rate limit, quota, sign-in, outage, unavailable model), a slim bar above the composer names the failure (e.g. `Rate limited (HTTP 429) · provider/model`) and offers **Switch model**, which opens the model picker in one click. It hides while the `/` menu is open and clears on the next successful turn or session switch.
 - **File references** — `Ctrl+Alt+K` (`Cmd+Option+K`) inserts the active selection as an `@file#37-42` mention into the prompt.
 - **Fix with OpenCode** — a lightbulb quick fix on any error/warning diagnostic sends the message and surrounding code straight into the agent prompt.
 - **Selection commands** — right-click to *Explain*, *Generate Unit Tests*, or *Review Code* with OpenCode.
