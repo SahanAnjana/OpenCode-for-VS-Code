@@ -1,4 +1,4 @@
-# OpenCode for VS Code
+# OpenCode in VS Code
 
 A Visual Studio Code extension that embeds the [OpenCode](https://opencode.ai) agent directly into VS Code's right secondary sidebar — styled to match Claude Code, with automatic server start/repair and deep editor integrations.
 
