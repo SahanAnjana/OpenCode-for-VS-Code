@@ -3,11 +3,12 @@ export function deactivate() {}
 
 import * as vscode from "vscode"
 import { spawn, type ChildProcess } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomInt } from "node:crypto"
 import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises"
-import { createWriteStream } from "node:fs"
+import { closeSync, createWriteStream, openSync } from "node:fs"
 import * as http from "node:http"
-import { homedir } from "node:os"
+import * as net from "node:net"
+import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 import claudeTheme from "./claude-theme.json"
 
@@ -27,6 +28,12 @@ const WATCH_PROBE_TIMEOUT_MS = 5000
 const WATCH_FAILURES = 3
 const LAUNCH_RETRY_MIN_MS = 10_000
 const LAUNCH_RETRY_MAX_MS = 5 * 60_000
+// The CLI waits up to about 18 seconds for a taken port before it gives up and says so.
+const LAUNCH_TIMEOUT_MS = 30_000
+// Replacement ports come from below the ranges that systems hand out for outgoing connections.
+const FREE_PORT_MIN = 20_000
+const FREE_PORT_MAX = 32_000
+const FREE_PORT_ATTEMPTS = 20
 
 const PALETTE_SEED_JS = `/* palette-seed.js — seeds the Rune settings theme from ?palette=<id> before the app boots.
  * Only fills the theme when the user has not already stored one, so manual theme picks persist. */
@@ -813,6 +820,12 @@ type Server = {
 
 type BridgeRequest = { type: "opencode:new-session" } | { type: "opencode:insert-text"; text: string }
 
+// The server cannot start because its port is taken, for example by a frozen OpenCode process.
+type BlockedPort = {
+  port: number
+  reason: string
+}
+
 type Registration = {
   url?: string
   password?: string
@@ -1249,6 +1262,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   private installTried = false
   private installing: Promise<string | undefined> | undefined
   private cliMissing = false
+  private blockedPort: BlockedPort | undefined
+  private announcedPort: number | undefined
+  private movingPort = false
+  private offlinePage: string | undefined
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
@@ -1356,17 +1373,83 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.failedChecks = 0
     this.launchDelay = LAUNCH_RETRY_MIN_MS
     this.nextLaunchAt = 0
+    this.blockedPort = undefined
+    this.announcedPort = undefined
     this.setStatus("online", server.url)
     if (this.view !== undefined) this.startModelPolling(server)
   }
 
   private showOffline() {
     const shown = this.offline
+    const page = this.cliMissing ? "cli-missing" : (this.blockedPort?.reason ?? "no-server")
     this.server = undefined
     this.offline = true
     this.stopModelPolling()
     this.setStatus("offline")
-    if (this.view !== undefined && !shown) this.view.webview.html = offlineHtml(randomNonce(), this.cliMissing)
+    if (this.view !== undefined && (!shown || this.offlinePage !== page)) {
+      this.view.webview.html = offlineHtml(randomNonce(), this.cliMissing, this.blockedPort)
+    }
+    this.offlinePage = page
+    this.announceBlockedPort()
+  }
+
+  // The sidebar page explains a blocked port itself; with the sidebar hidden, say it once per port.
+  private announceBlockedPort() {
+    const blocked = this.blockedPort
+    if (blocked === undefined || this.visible || this.movingPort || this.announcedPort === blocked.port) return
+    this.announcedPort = blocked.port
+    const action = "Use Another Port"
+    void vscode.window.showWarningMessage(`OpenCode can't start: ${blocked.reason}`, action).then((choice) => {
+      if (choice === action) void this.useAnotherPort()
+    })
+  }
+
+  // Moves the shared service to a free port. Only runs when the user asks for it, because it changes
+  // OpenCode's own service setting for terminals and other windows too.
+  async useAnotherPort() {
+    if (this.movingPort) return
+    this.movingPort = true
+    try {
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Moving OpenCode to another port…", cancellable: false },
+        () => this.moveToFreePort(),
+      )
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `OpenCode could not change its port: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    } finally {
+      this.movingPort = false
+    }
+  }
+
+  private async moveToFreePort() {
+    // A launch already under way still uses the old port, so let it finish first.
+    await this.starting?.catch(() => undefined)
+    // The old server may have recovered, or another window may have moved it already.
+    const running = await discoverServer(WATCH_PROBE_TIMEOUT_MS)
+    if (running !== undefined) return this.adopt(running)
+    const cli = await resolveCli()
+    if (cli === undefined) throw new Error("the opencode CLI was not found")
+    const port = await findFreePort()
+    if (port === undefined) throw new Error("no free port was found")
+    if ((await runCapture(cli, ["service", "set", "port", String(port)])) === undefined) {
+      throw new Error("`opencode service set port` failed")
+    }
+    this.blockedPort = undefined
+    this.nextLaunchAt = 0
+    this.launchDelay = LAUNCH_RETRY_MIN_MS
+    // The background check may have begun another launch on the old port in the meantime.
+    const pending = await this.starting?.catch(() => undefined)
+    this.blockedPort = undefined
+    const server = pending ?? (await this.connect(false))
+    if (this.disposed) return
+    if (server === undefined) {
+      this.showOffline()
+      throw new Error(`the server did not start on port ${port}`)
+    }
+    await this.adopt(server)
+    void vscode.window.showInformationMessage(`OpenCode is now running at ${server.url}.`)
   }
 
   private scheduleWatch(delay = WATCH_INTERVAL_MS) {
@@ -1426,14 +1509,22 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       return undefined
     }
     this.cliMissing = false
-    if (!(await launchService(cli))) return undefined
-    const deadline = Date.now() + 20_000
-    while (Date.now() < deadline) {
-      const server = await discoverServer()
-      if (server !== undefined) return server
-      await new Promise((resolve) => setTimeout(resolve, 400))
+    const launch = await launchService(cli)
+    if (launch === undefined) return undefined
+    try {
+      const deadline = Date.now() + LAUNCH_TIMEOUT_MS
+      while (Date.now() < deadline) {
+        const failed = launch.failed()
+        const server = await discoverServer()
+        if (server !== undefined) return server
+        if (failed) break
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      }
+      this.blockedPort = launch.failed() ? await parseBlockedPort(await launch.errors()) : undefined
+      return undefined
+    } finally {
+      await launch.cleanup()
     }
-    return undefined
   }
 
   private installWithProgress(): Promise<string | undefined> {
@@ -1569,6 +1660,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     const type = (message as { type?: unknown }).type
     if (type === "bridge-ready") this.markBridgeReady()
     if (type === "retry") void this.refresh()
+    if (type === "change-port") void this.useAnotherPort()
     if (type === "install") void this.installNow()
     if (type === "docs") void vscode.env.openExternal(vscode.Uri.parse("https://opencode.ai/docs"))
     if (type === "terminal") void vscode.commands.executeCommand("opencode-for-vs-code.openTerminal")
@@ -1592,7 +1684,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     }
     if (state === "offline") {
       this.status.text = "$(sparkle) OpenCode: Offline"
-      this.status.tooltip = "OpenCode — no running server found. Click to open the sidebar."
+      this.status.tooltip =
+        this.blockedPort === undefined
+          ? "OpenCode — no running server found. Click to open the sidebar."
+          : `OpenCode — can't start: ${this.blockedPort.reason} Click to open the sidebar.`
       this.status.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground")
     }
   }
@@ -1672,23 +1767,65 @@ function configuredServerUrl(): string | undefined {
 
 // Ask the OpenCode CLI to join or start the shared background service (`opencode serve --service`).
 // A contender that finds a healthy service exits right away; otherwise it registers `service.json`.
-function launchService(cli: string): Promise<boolean> {
-  return new Promise((resolve) => {
+// Its error output goes to a file rather than a pipe, because the server outlives this extension host.
+async function launchService(cli: string) {
+  const file = path.join(tmpdir(), `opencode-vscode-${randomBytes(8).toString("hex")}.log`)
+  const output = openSync(file, "wx", 0o600)
+  const cleanup = () => rm(file, { force: true }).catch(() => undefined)
+  let failed = false
+  const started = await new Promise<boolean>((resolve) => {
     // On Windows this runs through a shell, which would split an unquoted path at its spaces.
     const command = process.platform === "win32" ? `"${cli}"` : cli
     const child = spawn(command, ["serve", "--service"], {
-      detached: true,
+      // A detached shell on Windows loses the error output. Nothing is lost by not detaching there:
+      // only the shell ends with this process, while the server it started keeps running.
+      detached: process.platform !== "win32",
       windowsHide: true,
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", output],
       shell: process.platform === "win32",
       env: { ...process.env, OPENCODE_CALLER: "vscode" },
     })
     child.once("error", () => resolve(false))
+    child.once("exit", (code) => {
+      failed = code !== 0
+    })
     child.once("spawn", () => {
       child.unref()
       resolve(true)
     })
-  })
+  }).finally(() => closeSync(output))
+  if (!started) {
+    await cleanup()
+    return undefined
+  }
+  return { failed: () => failed, errors: () => readFile(file, "utf8").catch(() => ""), cleanup }
+}
+
+// Reads the CLI's "Managed service port N on HOST is already in use by PID P (name)" error, or its
+// variant for ports that Windows reserves.
+async function parseBlockedPort(errors: string): Promise<BlockedPort | undefined> {
+  const match = /Managed service port (\d+) on \S+ is (already in use|in a range Windows reserves)(?: by PID (\d+)(?: \(([^\s)]+))?)?/.exec(errors)
+  if (match === null) return undefined
+  const port = Number(match[1])
+  if (match[2] !== "already in use") return { port, reason: `port ${port} is reserved by Windows.` }
+  const name = match[4] === undefined ? undefined : path.basename(match[4])
+  const holder =
+    match[3] === undefined ? "another process" : name === undefined ? `process ${match[3]}` : `${name} (process ${match[3]})`
+  const frozen = /^opencode/i.test(name ?? "") && !(await probe(`http://127.0.0.1:${port}`))
+  return { port, reason: `port ${port} is held by ${holder}${frozen ? ", which has stopped responding" : ""}.` }
+}
+
+async function findFreePort(): Promise<number | undefined> {
+  for (let attempt = 0; attempt < FREE_PORT_ATTEMPTS; attempt++) {
+    const port = randomInt(FREE_PORT_MIN, FREE_PORT_MAX)
+    const free = await new Promise<boolean>((resolve) => {
+      const server = net.createServer()
+      server.once("error", () => resolve(false))
+      server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+  return undefined
 }
 
 // ---- First-run CLI bootstrap -------------------------------------------------
@@ -1827,7 +1964,8 @@ async function installCli(context: vscode.ExtensionContext, report: (message: st
 
 function runCapture(file: string, args: string[]): Promise<string | undefined> {
   return new Promise((resolve) => {
-    const child = spawn(file, args, {
+    // Quoted for the same reason as in launchService.
+    const child = spawn(process.platform === "win32" ? `"${file}"` : file, args, {
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
       shell: process.platform === "win32",
@@ -1996,19 +2134,26 @@ function webviewHtml(url: string, localOrigin: string) {
 </html>`
 }
 
-function offlineHtml(nonce: string, cliMissing = false) {
-  const heading = cliMissing ? "OpenCode CLI not found" : "No running OpenCode server"
-  const body = cliMissing
-    ? `The <code>opencode</code> command line tool isn't installed yet. Installing it takes a moment — the sidebar connects automatically once it's ready.`
-    : `Could not find or start the server. Make sure the <code>opencode</code> CLI is on your PATH, or set <code>opencode-for-vs-code.serverUrl</code> in your settings. Retrying automatically…`
-  const actions = cliMissing
-    ? `<button class="primary" id="install">Install now</button>
-      <button class="secondary" id="terminal">Open Terminal</button>`
-    : `<button class="primary" id="retry">Retry</button>
-      <button class="secondary" id="terminal">Open Terminal</button>`
-  const listeners = cliMissing
-    ? `document.getElementById("install").addEventListener("click", () => vscode.postMessage({ type: "install" }))`
-    : `document.getElementById("retry").addEventListener("click", () => vscode.postMessage({ type: "retry" }))`
+function offlineHtml(nonce: string, cliMissing: boolean, blocked: BlockedPort | undefined) {
+  let heading = "No running OpenCode server"
+  let body = `Could not find or start the server. Make sure the <code>opencode</code> CLI is on your PATH, or set <code>opencode-for-vs-code.serverUrl</code> in your settings. Retrying automatically…`
+  let buttons: { type: string; label: string }[] = [{ type: "retry", label: "Retry" }]
+  if (cliMissing) {
+    heading = "OpenCode CLI not found"
+    body = `The <code>opencode</code> command line tool isn't installed yet. Installing it takes a moment — the sidebar connects automatically once it's ready.`
+    buttons = [{ type: "install", label: "Install now" }]
+  } else if (blocked !== undefined) {
+    heading = "OpenCode's port is blocked"
+    body = `The server can't start: ${escapeHtml(blocked.reason)} You can move OpenCode to a free port. This changes its saved port for your terminals and other windows too; your chats are kept.`
+    buttons = [
+      { type: "change-port", label: "Use another port" },
+      { type: "retry", label: "Retry" },
+    ]
+  }
+  buttons.push({ type: "terminal", label: "Open Terminal" })
+  const actions = buttons
+    .map(({ type, label }, index) => `<button class="${index === 0 ? "primary" : "secondary"}" data-type="${type}">${label}</button>`)
+    .join("\n      ")
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -2023,7 +2168,7 @@ function offlineHtml(nonce: string, cliMissing = false) {
   h1 { margin: 12px 0 4px; font-size: 13px; font-weight: 600; letter-spacing: 0.01em; }
   p { margin: 0 0 16px; color: var(--vscode-descriptionForeground); }
   code { font-family: var(--vscode-editor-font-family); font-size: 12px; padding: 1px 4px; border-radius: 3px; background: var(--vscode-textCodeBlock-background); }
-  .actions { display: flex; gap: 8px; justify-content: center; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
   button { font: inherit; font-weight: 500; padding: 5px 12px; border-radius: 4px; border: 1px solid transparent; cursor: pointer; }
   button.primary { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
   button.primary:hover { background: var(--vscode-button-hoverBackground); }
@@ -2042,8 +2187,9 @@ function offlineHtml(nonce: string, cliMissing = false) {
   </main>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi()
-    ${listeners}
-    document.getElementById("terminal").addEventListener("click", () => vscode.postMessage({ type: "terminal" }))
+    for (const button of document.querySelectorAll("button")) {
+      button.addEventListener("click", () => vscode.postMessage({ type: button.dataset.type }))
+    }
   </script>
 </body>
 </html>`
